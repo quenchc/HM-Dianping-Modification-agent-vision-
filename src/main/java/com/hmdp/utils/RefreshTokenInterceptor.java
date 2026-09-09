@@ -25,8 +25,9 @@ public class RefreshTokenInterceptor implements HandlerInterceptor {
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
         String authorization = request.getHeader("authorization");
         String accessToken = null;
-        if (StrUtil.isNotBlank(authorization) && authorization.startsWith("Bearer ")) {
-            accessToken = authorization.substring(7);
+        if (StrUtil.isNotBlank(authorization)) {
+            // 兼容前端直接裸 token 与标准 Bearer 两种写法
+            accessToken = authorization.startsWith("Bearer ") ? authorization.substring(7) : authorization;
         }
 
         JwtUtil.Claims claims = jwtUtil.parse(accessToken);
