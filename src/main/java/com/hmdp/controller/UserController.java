@@ -10,7 +10,9 @@ import com.hmdp.service.IUserInfoService;
 import com.hmdp.service.IUserService;
 import com.hmdp.utils.UserHolder;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.*;
+import java.util.Map;
 
 import javax.annotation.Resource;
 import javax.servlet.http.HttpSession;
@@ -58,9 +60,20 @@ public class UserController {
      * @return 无
      */
     @PostMapping("/logout")
-    public Result logout(){
-        // TODO 实现登出功能
-        return Result.fail("功能未完成");
+    public Result logout(@RequestHeader(value = "authorization", required = false) String authorization){
+        if (authorization != null && authorization.startsWith("Bearer ")) {
+            return userService.logout(authorization.substring(7));
+        }
+        return Result.fail("未登录");
+    }
+
+    /**
+     * 使用 refresh token 无感续签，返回新的 access + refresh token
+     */
+    @PostMapping("/refresh")
+    public Result refresh(@RequestBody(required = false) Map<String, String> body){
+        String refreshToken = body != null ? body.get("refreshToken") : null;
+        return userService.refresh(refreshToken);
     }
 
     @GetMapping("/me")

@@ -1,15 +1,17 @@
 package com.hmdp.service.impl;
 
-import cn.hutool.core.bean.BeanUtil;
-import cn.hutool.core.bean.copier.CopyOptions;
 import cn.hutool.core.util.RandomUtil;
+import cn.hutool.core.util.IdUtil;
+import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.dto.LoginFormDTO;
+import com.hmdp.dto.LoginResultDTO;
 import com.hmdp.dto.Result;
-import com.hmdp.dto.UserDTO;
 import com.hmdp.entity.User;
 import com.hmdp.mapper.UserMapper;
 import com.hmdp.service.IUserService;
+import com.hmdp.utils.DeviceSessionService;
+import com.hmdp.utils.JwtUtil;
 import com.hmdp.utils.RegexUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -18,8 +20,6 @@ import org.springframework.stereotype.Service;
 import javax.annotation.Resource;
 import javax.servlet.http.HttpSession;
 
-import java.util.HashMap;
-import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import static com.hmdp.utils.RedisConstants.*;
@@ -39,6 +39,12 @@ import static com.hmdp.utils.SystemConstants.USER_NICK_NAME_PREFIX;
 public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IUserService {
     @Resource
     private StringRedisTemplate stringRedisTemplate;
+
+    @Resource
+    private JwtUtil jwtUtil;
+
+    @Resource
+    private DeviceSessionService deviceSessionService;
 
 
     @Override
@@ -92,23 +98,68 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
         }
 
         //保存用户信息到redis中
-        //生成token
-        String token = RandomUtil.randomString(10);
+        // 生成设备号（客户端可传，缺省则生成）
+        String deviceId = StrUtil.isBlank(loginForm.getDeviceId())
+                ? IdUtil.fastSimpleUUID() : loginForm.getDeviceId();
 
-        //将user转为hash
-        UserDTO userDTO = BeanUtil.copyProperties(user, UserDTO.class);
-        Map<String,Object> usermap = BeanUtil.beanToMap(userDTO,new HashMap<>(), CopyOptions.create()
-                .setIgnoreNullValue(true)
-                .setFieldValueEditor((fieldName,fieldValue)->fieldValue.toString())
-        );
+        // 登记设备，限制同一账号最多 3 台设备同时在线
+        deviceSessionService.registerDevice(String.valueOf(user.getId()), deviceId);
 
-        //返回token
-        stringRedisTemplate.opsForHash().putAll(LOGIN_USER_KEY+token,usermap);
+        // 签发 RS256 双 token
+        String accessToken = jwtUtil.createAccessToken(user.getId(), deviceId, user.getNickName(), user.getIcon());
+        String refreshToken = jwtUtil.createRefreshToken(user.getId(), deviceId, user.getNickName(), user.getIcon());
 
-        stringRedisTemplate.expire(LOGIN_USER_KEY+token,LOGIN_USER_TTL, TimeUnit.MINUTES);
+        LoginResultDTO dto = new LoginResultDTO();
+        dto.setAccessToken(accessToken);
+        dto.setRefreshToken(refreshToken);
+        dto.setUserId(user.getId());
+        dto.setNickName(user.getNickName());
+        dto.setIcon(user.getIcon());
+        dto.setDeviceId(deviceId);
 
-        return Result.ok(token);
+        return Result.ok(dto);
     }
+
+    @Override
+    public Result refresh(String refreshToken) {
+        JwtUtil.Claims claims = jwtUtil.parse(refreshToken);
+        if (claims == null || !jwtUtil.isRefresh(claims)
+                || deviceSessionService.isBlacklisted(claims.getJti())) {
+            return Result.fail("登录已过期，请重新登录");
+        }
+        if (!deviceSessionService.isDeviceActive(String.valueOf(claims.getUserId()), claims.getDeviceId())) {
+            return Result.fail("设备已下线");
+        }
+
+        // 续签：签发新的 access + refresh
+        String newAccess = jwtUtil.createAccessToken(
+                claims.getUserId(), claims.getDeviceId(), claims.getNickName(), claims.getIcon());
+        String newRefresh = jwtUtil.createRefreshToken(
+                claims.getUserId(), claims.getDeviceId(), claims.getNickName(), claims.getIcon());
+        deviceSessionService.refreshToken(String.valueOf(claims.getUserId()), claims.getDeviceId());
+
+        LoginResultDTO dto = new LoginResultDTO();
+        dto.setAccessToken(newAccess);
+        dto.setRefreshToken(newRefresh);
+        dto.setUserId(claims.getUserId());
+        dto.setNickName(claims.getNickName());
+        dto.setIcon(claims.getIcon());
+        dto.setDeviceId(claims.getDeviceId());
+        return Result.ok(dto);
+    }
+
+    @Override
+    public Result logout(String accessToken) {
+        JwtUtil.Claims claims = jwtUtil.parse(accessToken);
+        if (claims != null && jwtUtil.isAccess(claims)) {
+            // 主动失效：access token jti 加入黑名单
+            deviceSessionService.blacklist(claims.getJti(), JwtUtil.ACCESS_TTL_SECONDS);
+            // 移除设备在线记录
+            deviceSessionService.removeDevice(String.valueOf(claims.getUserId()), claims.getDeviceId());
+        }
+        return Result.ok();
+    }
+
 
     private User createUserWithPhone(String phone) {
 

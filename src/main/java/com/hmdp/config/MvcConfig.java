@@ -2,6 +2,8 @@ package com.hmdp.config;
 
 import com.hmdp.utils.LoginInterceptor;
 import com.hmdp.utils.RefreshTokenInterceptor;
+import com.hmdp.utils.JwtUtil;
+import com.hmdp.utils.DeviceSessionService;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
@@ -13,6 +15,12 @@ import javax.annotation.Resource;
 public class MvcConfig implements WebMvcConfigurer {
     @Resource
     private StringRedisTemplate stringRedisTemplate;
+
+    @Resource
+    private JwtUtil jwtUtil;
+
+    @Resource
+    private DeviceSessionService deviceSessionService;
 
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
@@ -26,8 +34,10 @@ public class MvcConfig implements WebMvcConfigurer {
                         "/shop-type/**",
                         "/user/code",
                         "/user/login",
-                        "/blog/hot"
+                        "/user/refresh",
+                        "/blog/hot",
+                        "/stats/**"
                 ).order(1);
-        registry.addInterceptor(new RefreshTokenInterceptor(stringRedisTemplate)).addPathPatterns("/**").order(0);
+        registry.addInterceptor(new RefreshTokenInterceptor(jwtUtil, deviceSessionService)).addPathPatterns("/**").order(0);
     }
 }

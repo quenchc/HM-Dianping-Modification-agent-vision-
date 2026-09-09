@@ -16,4 +16,7 @@ public interface IShopService extends IService<Shop> {
     Result queryById(long id);
 
     Result update(Shop shop);
+
+    /** 附近商铺查询（Geo + 热度加权）。 */
+    Result queryNearby(Integer typeId, Double x, Double y, Integer current);
 }

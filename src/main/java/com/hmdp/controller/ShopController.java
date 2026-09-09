@@ -99,4 +99,17 @@ public class ShopController {
         // 返回数据
         return Result.ok(page.getRecords());
     }
+
+    /**
+     * 附近商铺查询：GeoHash + 热度加权排序
+     */
+    @GetMapping("/nearby")
+    public Result queryNearby(
+            @RequestParam("typeId") Integer typeId,
+            @RequestParam("x") Double x,
+            @RequestParam("y") Double y,
+            @RequestParam(value = "current", defaultValue = "1") Integer current
+    ) {
+        return shopService.queryNearby(typeId, x, y, current);
+    }
 }
