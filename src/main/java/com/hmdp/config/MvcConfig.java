@@ -36,7 +36,10 @@ public class MvcConfig implements WebMvcConfigurer {
                         "/user/login",
                         "/user/refresh",
                         "/blog/hot",
-                        "/stats/**"
+                        "/stats/**",
+                        // 健康检查与错误页不应要求登录，否则 G0 的 /actuator/health 会返回 401
+                        "/actuator/**",
+                        "/error"
                 ).order(1);
         registry.addInterceptor(new RefreshTokenInterceptor(jwtUtil, deviceSessionService)).addPathPatterns("/**").order(0);
     }

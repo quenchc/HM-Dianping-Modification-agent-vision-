@@ -4,6 +4,17 @@ target/
 !**/src/main/**/target/
 !**/src/test/**/target/
 
+### 本地密钥与配置（不入库） ###
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+config/local.env
+application-local.yaml
+application.yaml.bak-*
+logs/
+
 ### STS ###
 .apt_generated
 .classpath
@@ -31,3 +42,11 @@ build/
 
 ### VS Code ###
 .vscode/
+
+### Python（agent/）###
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
