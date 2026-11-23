@@ -38,6 +38,11 @@ public class SeckillVoucher implements Serializable {
     private Integer stock;
 
     /**
+     * 活动初始库存，用于对账
+     */
+    private Integer initialStock;
+
+    /**
      * 创建时间
      */
     private LocalDateTime createTime;

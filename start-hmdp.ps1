@@ -284,12 +284,15 @@ if ($Rebuild -or -not (Test-Path $MainClass)) {
     Write-Host "   已有编译产物，跳过（需要重编请加 -Rebuild）"
 }
 
-# ---------- 4/8 JWT 密钥 ----------
-Write-Host "== 4/8 检查 JWT 密钥 ==" -ForegroundColor Cyan
+# ---------- 4/8 JWT / 委托令牌密钥 ----------
+Write-Host "== 4/8 检查 JWT 与委托令牌密钥 ==" -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $KeyDir | Out-Null
-if (-not (Test-Path (Join-Path $KeyDir "jwt_private.pem"))) {
-    $keyExit = Invoke-NativeCommand $Java @("-cp", (Join-Path $Proj "target\classes"), "com.hmdp.tools.KeyGen", $KeyDir) @()
-    if ($keyExit -ne 0) { throw "JWT 密钥生成失败（exit=$keyExit）" }
+$jwtPrivate = Join-Path $KeyDir "jwt_private.pem"
+$agentPrivate = Join-Path $KeyDir "agent_delegation_private.pem"
+if ((-not (Test-Path $jwtPrivate)) -or (-not (Test-Path $agentPrivate))) {
+    # KeyGen 默认生成两套密钥；已存在的那套会自动跳过
+    $keyExit = Invoke-NativeCommand $Java @("-cp", (Join-Path $Proj "target\classes"), "com.hmdp.tools.KeyGen", $KeyDir, "all") @()
+    if ($keyExit -ne 0) { throw "JWT/委托令牌密钥生成失败（exit=$keyExit）" }
 } else {
     Write-Host "   密钥已存在：$KeyDir"
 }
@@ -309,7 +312,8 @@ if ($oldPid -gt 0) {
 }
 
 $deps = (Get-Content $CpFile -Raw).Trim()
-$runCp = "$(Join-Path $Proj 'target\classes');$(Join-Path $Proj 'src\main\resources');$deps"
+# 资源目录放在 classes 前面：Lua / yaml 改动后无需依赖 Maven 重新 copy-resources
+$runCp = "$(Join-Path $Proj 'src\main\resources');$(Join-Path $Proj 'target\classes');$deps"
 
 # 数据库预检：密码错误时立即失败，而不是等 Hikari 重试 90 秒
 $dbPingClass = Join-Path $Proj "target\classes\com\hmdp\tools\DbPing.class"
@@ -470,4 +474,8 @@ if (-not $SkipPython) { Write-Host "    Agent      : $AgentLog / $AgentErr" }
 Write-Host "    基础设施   : docker compose -f docker-compose.infra.yml logs -f"
 Write-Host ""
 Write-Host "  验收：powershell -ExecutionPolicy Bypass -File .\scripts\verify-m0.ps1"
+Write-Host "  MQ 指标：powershell -ExecutionPolicy Bypass -File .\scripts\check-mq-health.ps1"
+if (-not $env:ADMIN_TOKEN) {
+    Write-Host "  提示：未配置 ADMIN_TOKEN，/admin/** 管理接口保持关闭（fail-closed）" -ForegroundColor Yellow
+}
 Write-Host "  提示：若页面样式/脚本异常，浏览器按 Ctrl+F5 强制刷新一次"

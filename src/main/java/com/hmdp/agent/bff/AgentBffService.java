@@ -1,0 +1,175 @@
+package com.hmdp.agent.bff;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hmdp.internal.auth.DelegationTokenService;
+import com.hmdp.mq.support.TraceContext;
+import io.netty.channel.ChannelOption;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.ParameterizedTypeReference;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.client.reactive.ReactorClientHttpConnector;
+import org.springframework.http.codec.ServerSentEvent;
+import org.springframework.stereotype.Service;
+import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.web.reactive.function.client.WebClientException;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+import reactor.netty.http.client.HttpClient;
+
+import javax.annotation.PostConstruct;
+import javax.annotation.Resource;
+import java.net.ConnectException;
+import java.time.Duration;
+import java.util.Map;
+import java.util.concurrent.TimeoutException;
+
+/**
+ * Java BFF → Python Agent 的流式客户端（M3-08）。
+ *
+ * 只做“可信转发”：委托令牌、用户/会话/trace 上下文、内网 HMAC 签名、超时与错误映射。
+ * 不解析模型内容，避免 BFF 与 Agent 两层逻辑互相甩锅。
+ */
+@Slf4j
+@Service
+public class AgentBffService {
+
+    private static final ParameterizedTypeReference<ServerSentEvent<String>> SSE_TYPE =
+            new ParameterizedTypeReference<ServerSentEvent<String>>() {
+            };
+
+    @Value("${agent.base-url}")
+    private String baseUrl;
+
+    @Value("${agent.internal-token:}")
+    private String internalToken;
+
+    @Value("${agent.connect-timeout-ms:300}")
+    private int connectTimeoutMs;
+
+    @Value("${agent.read-timeout-ms:1500}")
+    private int readTimeoutMs;
+
+    @Value("${agent.chat-path:/v1/chat/stream}")
+    private String chatPath;
+
+    @Value("${agent.chat-timeout-seconds:300}")
+    private long chatTimeoutSeconds;
+
+    @Resource
+    private ObjectMapper objectMapper;
+
+    @Resource
+    private DelegationTokenService delegationTokenService;
+
+    private WebClient webClient;
+
+    @PostConstruct
+    public void init() {
+        HttpClient httpClient = HttpClient.create()
+                .tcpConfiguration(tcp -> tcp.option(ChannelOption.CONNECT_TIMEOUT_MILLIS,
+                        Integer.valueOf(connectTimeoutMs)))
+                .responseTimeout(Duration.ofMillis(Math.max(readTimeoutMs, 1000)));
+        this.webClient = WebClient.builder()
+                .baseUrl(baseUrl)
+                .clientConnector(new ReactorClientHttpConnector(httpClient))
+                .build();
+    }
+
+    public Flux<AgentStreamEvent> streamChat(Long userId, String sessionId,
+                                             DelegationTokenService.IssuedToken issued,
+                                             String traceId, Object chatRequest) {
+        return doStream(userId, sessionId, issued.getToken(), traceId, chatRequest)
+                .doFinally(signal -> revokeQuietly(issued));
+    }
+
+    /** 测试/内部复用：直接传入令牌字符串，不负责撤销。 */
+    public Flux<AgentStreamEvent> streamChat(Long userId, String sessionId, String delegationToken,
+                                             String traceId, Object chatRequest) {
+        return doStream(userId, sessionId, delegationToken, traceId, chatRequest);
+    }
+
+    private Flux<AgentStreamEvent> doStream(Long userId, String sessionId, String delegationToken,
+                                            String traceId, Object chatRequest) {
+        String body;
+        Map<String, String> signatureHeaders;
+        try {
+            body = objectMapper.writeValueAsString(chatRequest);
+            signatureHeaders = InternalHmacSigner.sign(internalToken, "POST", chatPath, body);
+        } catch (AgentCallException e) {
+            return Flux.error(e);
+        } catch (Exception e) {
+            return Flux.error(new AgentCallException("AGENT_UNAVAILABLE", 500, false,
+                    "对话请求序列化失败", e));
+        }
+
+        String effectiveTraceId = traceId == null || traceId.isEmpty() ? TraceContext.currentTraceId() : traceId;
+        return webClient.post()
+                .uri(chatPath)
+                .contentType(MediaType.APPLICATION_JSON)
+                .accept(MediaType.TEXT_EVENT_STREAM)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + delegationToken)
+                .header("X-Trace-Id", effectiveTraceId)
+                .header("X-Session-Id", sessionId == null ? "" : sessionId)
+                .header("X-User-Id", String.valueOf(userId))
+                .headers(headers -> signatureHeaders.forEach(headers::set))
+                .bodyValue(body)
+                .retrieve()
+                .onStatus(HttpStatus::isError, response -> response.bodyToMono(String.class)
+                        .defaultIfEmpty("")
+                        .map(errorBody -> mapHttpError(response.statusCode().value(), errorBody)))
+                .bodyToFlux(SSE_TYPE)
+                .map(event -> new AgentStreamEvent(event.event(), event.data(), event.id()))
+                .timeout(Duration.ofSeconds(chatTimeoutSeconds))
+                .onErrorMap(TimeoutException.class, error -> new AgentCallException(
+                        "AGENT_UNAVAILABLE", 504, true, "Agent 响应超时"))
+                .onErrorMap(WebClientException.class, error -> mapTransportError(error))
+                .onErrorMap(error -> !(error instanceof AgentCallException), error -> new AgentCallException(
+                        "AGENT_UNAVAILABLE", 503, true,
+                        "Python Agent 请求失败：" + error.getClass().getSimpleName(), error))
+                .doOnCancel(() -> log.info("BFF 取消上游 SSE traceId={} sessionId={}", effectiveTraceId, sessionId))
+                .doOnError(error -> log.warn("BFF SSE 失败 traceId={} sessionId={} error={}",
+                        effectiveTraceId, sessionId, error.toString()));
+    }
+
+    private Throwable mapHttpError(int status, String body) {
+        if (status == 429) {
+            return new AgentCallException("RATE_LIMITED", 429, true, "Agent 触发限流", null);
+        }
+        if (status == 401 || status == 403) {
+            return new AgentCallException("AGENT_UNAVAILABLE", 503, false,
+                    "BFF 内网签名被 Python 拒绝（检查 AGENT_INTERNAL_TOKEN）");
+        }
+        return new AgentCallException("AGENT_UNAVAILABLE", 503, true,
+                "Python Agent 返回 " + status + "：" + trim(body));
+    }
+
+    private Throwable mapTransportError(WebClientException error) {
+        Throwable cause = error.getCause();
+        if (cause instanceof ConnectException
+                || cause != null && cause.getClass().getSimpleName().contains("Connect")) {
+            return new AgentCallException("AGENT_UNAVAILABLE", 503, true,
+                    "Python Agent 不可用（连接失败）", error);
+        }
+        return new AgentCallException("AGENT_UNAVAILABLE", 503, true,
+                "Python Agent 请求失败：" + error.getMessage(), error);
+    }
+
+    private void revokeQuietly(DelegationTokenService.IssuedToken issued) {
+        try {
+            delegationTokenService.revoke(issued.getJti(), issued.getExpiresAt());
+        } catch (RuntimeException e) {
+            log.warn("撤销委托令牌失败 jti={}", issued.getJti(), e);
+        }
+    }
+
+    private String trim(String body) {
+        if (body == null) {
+            return "";
+        }
+        String text = body.replaceAll("\\s+", " ").trim();
+        return text.length() > 200 ? text.substring(0, 200) + "..." : text;
+    }
+}

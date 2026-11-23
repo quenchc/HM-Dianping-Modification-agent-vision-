@@ -43,6 +43,11 @@ public class VoucherOrder implements Serializable {
     private Long voucherId;
 
     /**
+     * 秒杀请求 id，用于结果查询与幂等
+     */
+    private String requestId;
+
+    /**
      * 支付方式 1：余额支付；2：支付宝；3：微信
      */
     private Integer payType;

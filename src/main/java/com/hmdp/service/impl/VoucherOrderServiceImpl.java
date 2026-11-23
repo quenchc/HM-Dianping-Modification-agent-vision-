@@ -1,123 +1,213 @@
 package com.hmdp.service.impl;
 
-import cn.hutool.core.io.resource.ResourceUtil;
-import cn.hutool.core.util.IdUtil;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
-import com.hmdp.dto.Result;
 import com.hmdp.dto.UserDTO;
+import com.hmdp.entity.SeckillRequest;
 import com.hmdp.entity.SeckillVoucher;
 import com.hmdp.entity.VoucherOrder;
 import com.hmdp.mapper.VoucherOrderMapper;
+import com.hmdp.mq.constant.MqConstants;
+import com.hmdp.mq.event.EventEnvelope;
+import com.hmdp.mq.event.EventType;
+import com.hmdp.mq.event.Ulid;
+import com.hmdp.mq.event.payload.SeckillOrderRequestedEvent;
+import com.hmdp.mq.producer.MessageProducer;
+import com.hmdp.mq.producer.SendOutcome;
+import com.hmdp.mq.support.TraceContext;
+import com.hmdp.seckill.SeckillCacheService;
+import com.hmdp.seckill.SeckillMetrics;
+import com.hmdp.seckill.SeckillRedisService;
+import com.hmdp.seckill.SeckillRequestService;
+import com.hmdp.seckill.SeckillRequestStatus;
+import com.hmdp.seckill.SeckillStockService;
+import com.hmdp.seckill.SeckillSubmitResult;
 import com.hmdp.service.ISeckillVoucherService;
 import com.hmdp.service.IVoucherOrderService;
 import com.hmdp.utils.UserHolder;
-import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.script.DefaultRedisScript;
-import org.springframework.data.redis.core.script.RedisScript;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import javax.annotation.Resource;
 import java.time.LocalDateTime;
-import java.util.Arrays;
-import java.util.Collections;
-
-import static com.hmdp.utils.RedisConstants.SECKILL_RATE_LIMIT_KEY;
-import static com.hmdp.utils.RedisConstants.SECKILL_STOCK_KEY;
-import static com.hmdp.utils.RedisConstants.SECKILL_USER_KEY;
+import java.util.Map;
 
 /**
- * 秒杀下单服务：
- * 1) 令牌桶限流（每 IP 每秒 2 令牌）；
- * 2) Lua 脚本原子扣减 Redis 库存 + 一人一单去重，防止超卖；
- * 3) Redis 与 MySQL 库存双写；
- * 4) 超时未支付由 SeckillOrderTimeoutTask 自动回补库存并异步补偿。
+ * 秒杀接单（M2-03/04）：
+ * 限流 → 时间窗 → 复用已有 requestId → Lua 预扣 → 落请求记录 → 500ms 同步发送。
+ *
+ * 落单不在本类完成：消费者负责 MySQL 事务、库存扣减与订单插入。
  */
+@Slf4j
 @Service
-public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, VoucherOrder> implements IVoucherOrderService {
+public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, VoucherOrder>
+        implements IVoucherOrderService {
+
+    private static final long SEND_TIMEOUT_MS = 500L;
 
     @Resource
-    private StringRedisTemplate stringRedisTemplate;
+    private SeckillRedisService redisService;
+
     @Resource
     private ISeckillVoucherService seckillVoucherService;
 
-    /** 秒杀原子脚本：扣库存 + 一人一单去重 */
-    private static final RedisScript<Long> SECKILL_SCRIPT = new DefaultRedisScript<>(
-            ResourceUtil.readUtf8Str("lua/seckill.lua"), Long.class);
-    /** 令牌桶限流脚本 */
-    private static final RedisScript<Long> RATE_LIMIT_SCRIPT = new DefaultRedisScript<>(
-            ResourceUtil.readUtf8Str("lua/rate_limit.lua"), Long.class);
+    @Resource
+    private SeckillRequestService requestService;
 
-    /** 每 IP 每秒放行令牌数 */
-    private static final long RATE_LIMIT = 2L;
-    private static final long RATE_CAPACITY = 2L;
+    @Resource
+    private SeckillCacheService cacheService;
+
+    @Resource
+    private SeckillStockService stockService;
+
+    @Resource
+    private MessageProducer producer;
+
+    @Resource
+    private SeckillMetrics metrics;
 
     @Override
-    public Result seckillVoucher(Long voucherId, String ip) {
-        // 1) 令牌桶限流
-        Long allowed = stringRedisTemplate.execute(
-                RATE_LIMIT_SCRIPT,
-                Collections.singletonList(SECKILL_RATE_LIMIT_KEY + ip),
-                String.valueOf(RATE_LIMIT),
-                String.valueOf(RATE_CAPACITY),
-                String.valueOf(System.currentTimeMillis()));
-        if (allowed == null || allowed == 0L) {
-            return Result.fail("请求过于频繁，请稍后再试");
-        }
-
+    public SeckillSubmitResult seckillVoucher(Long voucherId, String ip) {
         UserDTO user = UserHolder.getUser();
         if (user == null) {
-            return Result.fail("请先登录");
+            return SeckillSubmitResult.rejected(401, "请先登录");
         }
-        Long userId = user.getId();
+        return seckillVoucher(voucherId, ip, user.getId());
+    }
 
-        // 2) 校验秒杀时间窗口
+    @Override
+    public SeckillSubmitResult seckillVoucher(Long voucherId, String ip, Long userId) {
+        // 1) 限流放在最前面：未登录脚本也会消耗令牌
+        if (!redisService.acquireRate(ip)) {
+            metrics.recordAccept("RATE_LIMITED");
+            return SeckillSubmitResult.rejected(429, "请求过于频繁，请稍后再试");
+        }
+        if (userId == null) {
+            return SeckillSubmitResult.rejected(401, "缺少用户身份");
+        }
+
+        // 2) 时间窗
         SeckillVoucher seckillVoucher = seckillVoucherService.getById(voucherId);
         if (seckillVoucher == null) {
-            return Result.fail("秒杀券不存在");
+            return SeckillSubmitResult.rejected(404, "秒杀券不存在");
         }
         LocalDateTime now = LocalDateTime.now();
         if (now.isBefore(seckillVoucher.getBeginTime())) {
-            return Result.fail("秒杀尚未开始");
+            return SeckillSubmitResult.rejected(200, "秒杀尚未开始");
         }
         if (now.isAfter(seckillVoucher.getEndTime())) {
-            return Result.fail("秒杀已结束");
+            return SeckillSubmitResult.rejected(200, "秒杀已结束");
         }
 
-        // 3) Lua 原子扣库存 + 去重
-        Long result = stringRedisTemplate.execute(
-                SECKILL_SCRIPT,
-                Arrays.asList(SECKILL_STOCK_KEY + voucherId, SECKILL_USER_KEY + voucherId),
-                String.valueOf(userId));
-        if (result == null || result != 0L) {
-            if (result != null) {
-                if (result == -1L) {
-                    return Result.fail("库存未初始化");
-                }
-                if (result == -2L) {
-                    return Result.fail("库存不足");
-                }
-                if (result == -3L) {
-                    return Result.fail("不能重复下单");
-                }
+        // 3) 重复点击复用：Redis reqmap → DB 活跃请求（Redis 丢失时兜底）
+        SeckillSubmitResult existing = resolveExisting(userId, voucherId);
+        if (existing != null) {
+            metrics.recordAccept("REUSE");
+            return existing;
+        }
+
+        // 4) 预扣（Redis 库存缺失时按 MySQL 懒加载重建）
+        if (stockService.ensureStock(voucherId) == null) {
+            return SeckillSubmitResult.rejected(404, "秒杀券不存在");
+        }
+        String requestId = Ulid.next();
+        int result = redisService.preDeduct(voucherId, userId);
+        if (result == -1) {
+            // 极端情况下 key 在 ensure 之后被删除，重建后重试一次
+            if (stockService.ensureStock(voucherId) != null) {
+                result = redisService.preDeduct(voucherId, userId);
             }
-            return Result.fail("下单失败");
+        }
+        if (result != 0) {
+            if (result == -3) {
+                // 并发重复：另一个线程刚刚写入 reqmap 或 DB
+                SeckillSubmitResult raced = resolveExisting(userId, voucherId);
+                if (raced != null) {
+                    return raced;
+                }
+                return SeckillSubmitResult.rejected(200, "不能重复下单");
+            }
+            if (result == -1) {
+                return SeckillSubmitResult.rejected(200, "库存未初始化");
+            }
+            if (result == -2) {
+                return SeckillSubmitResult.rejected(200, "库存不足");
+            }
+            return SeckillSubmitResult.rejected(200, "下单失败");
         }
 
-        // 4) 创建订单（未支付）
-        VoucherOrder order = new VoucherOrder();
-        order.setId(IdUtil.getSnowflake().nextId());
-        order.setUserId(userId);
-        order.setVoucherId(voucherId);
-        order.setStatus(1);
-        order.setPayType(1);
-        save(order);
+        // 5) 落请求记录（事实来源），再写缓存
+        try {
+            requestService.createQueued(requestId, userId, voucherId);
+        } catch (RuntimeException e) {
+            cacheService.compensateOnce("request:" + requestId, voucherId, userId);
+            log.error("写入秒杀请求失败 requestId={} userId={} voucherId={}", requestId, userId, voucherId, e);
+            return SeckillSubmitResult.rejected(503, "系统繁忙，请稍后重试");
+        }
+        try {
+            cacheService.saveQueued(requestId, userId, voucherId);
+            cacheService.bindRequest(userId, voucherId, requestId);
+        } catch (RuntimeException e) {
+            // Redis 失败不影响 DB 事实，结果查询会回源
+            log.warn("写入秒杀缓存失败 requestId={}", requestId, e);
+        }
 
-        // 5) MySQL 库存双写
-        seckillVoucherService.update()
-                .setSql("stock = stock - 1")
-                .eq("voucher_id", voucherId)
-                .update();
+        // 6) 同步发送，超时 500ms
+        SeckillOrderRequestedEvent payload = new SeckillOrderRequestedEvent(requestId, userId, voucherId, ip);
+        EventEnvelope<SeckillOrderRequestedEvent> event = EventEnvelope.of(
+                EventType.SECKILL_ORDER_REQUESTED, "hmdp-order-service", userId, payload, TraceContext.currentTraceId());
+        // eventId 复用 requestId：既唯一，又让管理端重投可以精确命中消费幂等键
+        event.setEventId(requestId);
+        SendOutcome outcome = producer.send(MqConstants.Topics.SECKILL_ORDER, MqConstants.Tags.CREATE,
+                userId + ":" + voucherId, event, SEND_TIMEOUT_MS);
 
-        return Result.ok(order.getId());
+        if (outcome.isOk()) {
+            metrics.recordAccept("QUEUED");
+            return SeckillSubmitResult.accepted(requestId, SeckillRequestStatus.QUEUED);
+        }
+        if (outcome.getStatus() == SendOutcome.Status.SEND_UNKNOWN) {
+            requestService.markSendingUnknown(requestId);
+            cacheService.markSendingUnknown(requestId);
+            metrics.recordAccept("SENDING_UNKNOWN");
+            return SeckillSubmitResult.accepted(requestId, SeckillRequestStatus.SENDING_UNKNOWN);
+        }
+
+        // 明确失败：可以安全回补（消息确定未入队）
+        try {
+            requestService.markFailed(requestId, "SEND_FAILED");
+            cacheService.markFailed(requestId, "SEND_FAILED");
+        } finally {
+            cacheService.unbindRequest(userId, voucherId);
+            cacheService.compensateOnce("request:" + requestId, voucherId, userId);
+        }
+        metrics.recordAccept("SEND_FAILED");
+        return SeckillSubmitResult.rejected(503, "系统繁忙，请稍后重试");
+    }
+
+    private SeckillSubmitResult resolveExisting(Long userId, Long voucherId) {
+        String bound = cacheService.getBoundRequestId(userId, voucherId);
+        if (bound != null) {
+            Map<String, String> cache = cacheService.getRequest(bound);
+            SeckillRequestStatus status = cache.isEmpty()
+                    ? null : SeckillRequestStatus.fromName(cache.get("status"));
+            if (status == SeckillRequestStatus.CREATED) {
+                return SeckillSubmitResult.accepted(bound, status);
+            }
+            if (status != null && !status.isTerminal()) {
+                return SeckillSubmitResult.accepted(bound, status);
+            }
+            if (status == SeckillRequestStatus.FAILED || status == SeckillRequestStatus.CANCELLED) {
+                cacheService.unbindRequest(userId, voucherId);
+            }
+        }
+
+        // Redis 丢失时用 DB 兜底
+        SeckillRequest active = requestService.findLatestActive(userId, voucherId);
+        if (active != null) {
+            SeckillRequestStatus status = SeckillRequestStatus.fromDb(active.getStatus());
+            cacheService.backfill(active);
+            cacheService.bindRequest(userId, voucherId, active.getRequestId());
+            return SeckillSubmitResult.accepted(active.getRequestId(), status);
+        }
+        return null;
     }
 }

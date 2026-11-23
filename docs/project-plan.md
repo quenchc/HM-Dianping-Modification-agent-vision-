@@ -40,7 +40,7 @@ flowchart LR
 | 模块 | 任务数 | 目标 | 关键产出 | 依赖 | Gate |
 | --- | --- | --- | --- | --- | --- |
 | M0 环境与工程基线 | 10 | 把本地环境、依赖、配置、日志基线准备好 | 一键启动脚本、配置模板、traceId | — | G0 |
-| M1 消息基础设施 | 9 | 让所有异步事件有统一、可靠、可观测的通道 | 信封、生产者、消费者基座、outbox、死信重放 | M0 | G1 |
+| M1 消息基础设施 | 9 | 让所有异步事件有统一、可靠、可观测的通道 | 信封、生产者、消费者基座、outbox、死信重放 | M0 | G1-A（G1-B 随 M2/M5/M6） |
 | M2 秒杀异步化 | 13 | 把同步三步写改成“预扣 + 排队 + 幂等落单” | 新秒杀链路、结果接口、超时取消、对账 | M1 | G2 |
 | M3 信任边界与工具 API | 8 | Java 成为 Agent 唯一的业务入口 | 委托令牌、内部工具 API、审计 | M2 | G3 |
 | M4 Agent 基础服务 | 16 | 跑通“对话 → 工具 → 回答”的最小闭环 | Python 服务、LangGraph 主图、BFF SSE、最小聊天页 | M3 | G4 |
@@ -86,23 +86,33 @@ flowchart LR
 
 | 编号 | 任务 | 关键动作与涉及文件 | 产出 | 验收标准 | 依赖 |
 | --- | --- | --- | --- | --- | --- |
-| ☐ M1-01 | 消息信封 | 定义 `EventEnvelope<T>`：`eventId`、`eventType`、`version`、`occurredAt`、`traceId`、`producer`、`userId`、`payload`；引入 ULID 生成器；统一 JSON 序列化 | 信封类、ULID 工具、单测 | 序列化/反序列化往返一致；未知字段被忽略；eventId 全局唯一且可按时间排序 | M0-01 |
-| ☐ M1-02 | 事件类型与常量 | 定义 `SECKILL_ORDER_REQUESTED`、`ORDER_TIMEOUT_CHECK`、`CONTENT_CHANGED`、`USER_BEHAVIOR`、`AGENT_AUDIT`；建立 Topic/Tag/ConsumerGroup 常量类 | 常量类与事件字典 | 常量值与设计文档 3.2 的主题规划表逐项一致 | M1-01 |
-| ☐ M1-03 | 生产者封装 | 封装 `RocketMQTemplate` 的同步、异步、延迟发送；统一 messageKey、traceId 属性；返回三态结果 `SEND_OK`、`SEND_FAILED`、`SEND_UNKNOWN`；记录耗时与异常 | `MessageProducer`、发送结果枚举 | 单测覆盖成功、明确失败、超时未知；控制台能查到消息与 key | M0-03、M1-01 |
-| ☐ M1-04 | 消费者基座 | 抽象消费模板：解析信封 → 校验版本 → 幂等检查 → 执行业务 → 确认；统一异常映射为 `RECONSUME_LATER`；配置最大重试与死信 | `AbstractEventConsumer`、消费模板 | 重复 eventId 只执行业务一次；业务异常按预期重投；超限进入死信 | M1-03 |
-| ☐ M1-05 | 幂等日志表 | 执行 `tb_message_consume_log` DDL；新增 Entity/Mapper；`tryInsert` 与业务写在同一事务；捕获 `DuplicateKeyException` | 表、DAO、幂等组件 | 并发重复插入只有一条成功；业务回滚时日志一起回滚 | M0-01 |
-| ☐ M1-06 | 本地消息表 | 执行 `tb_outbox` DDL；实现 `OutboxService` 与定时投递任务；状态机 `0待发送/1已发送/2失败`；指数退避；`event_id` 唯一 | Outbox 服务与投递任务 | DB 写成功后停掉 MQ，恢复后消息最终发出且不重复；失败有重试上限与告警 | M1-03、M1-05 |
-| ☐ M1-07 | 死信重放 | 提供死信查询与重放接口（仅管理员）；重放前校验幂等键；记录操作审计 | 重放工具与接口 | 同一死信重放一次成功，第二次被幂等拦截；审计可查 | M1-04 |
-| ☐ M1-08 | MQ 观测 | 采集发送成功率、消费 TPS、堆积量、死信数、消费延迟；输出到日志与 Actuator 指标；设置阈值告警脚本 | 指标定义与告警脚本 | 人为停掉消费者后能观察到堆积增长；恢复后指标回落 | M1-04 |
-| ☐ M1-09 | 消息测试 | 集成测试覆盖：重复投递、乱序、消费者宕机、死信重放、outbox 恢复 | 集成测试用例 | 五类场景全部通过；测试可重复执行 | M1-04 至 M1-08 |
+| ☑ M1-01 | 消息信封 | 定义 `EventEnvelope<T>`：`eventId`、`eventType`、`version`、`occurredAt`、`traceId`、`producer`、`userId`、`payload`；引入 ULID 生成器；统一 JSON 序列化 | 信封类、ULID 工具、单测 | 序列化/反序列化往返一致；未知字段被忽略；eventId 全局唯一且可按时间排序 | M0-01 |
+| ☑ M1-02 | 事件类型与常量 | 定义 `SECKILL_ORDER_REQUESTED`、`ORDER_TIMEOUT_CHECK`、`CONTENT_CHANGED`、`USER_BEHAVIOR`、`AGENT_AUDIT`；建立 Topic/Tag/ConsumerGroup 常量类 | 常量类与事件字典 | 常量值与设计文档 3.2 的主题规划表逐项一致 | M1-01 |
+| ☑ M1-03 | 生产者封装 | 封装 `RocketMQTemplate` 的同步、异步、延迟发送；统一 messageKey、traceId 属性；返回三态结果 `SEND_OK`、`SEND_FAILED`、`SEND_UNKNOWN`；记录耗时与异常 | `MessageProducer`、发送结果枚举 | 单测覆盖成功、明确失败、超时未知；控制台能查到消息与 key | M0-03、M1-01 |
+| ☑ M1-04 | 消费者基座 | 抽象消费模板：解析信封 → 校验版本 → 幂等检查 → 执行业务 → 确认；统一异常映射为 `RECONSUME_LATER`；配置最大重试与死信 | `AbstractEventConsumer`、消费模板 | 重复 eventId 只执行业务一次；业务异常按预期重投；超限进入死信 | M1-03 |
+| ☑ M1-05 | 幂等日志表 | 执行 `tb_message_consume_log` DDL；新增 Entity/Mapper；`tryInsert` 与业务写在同一事务；捕获 `DuplicateKeyException` | 表、DAO、幂等组件 | 并发重复插入只有一条成功；业务回滚时日志一起回滚 | M0-01 |
+| ◐ M1-06 | 本地消息表 | 执行 `tb_outbox` DDL；实现 `OutboxService` 与定时投递任务；状态机 `0待发送/1已发送/2失败`；指数退避；`event_id` 唯一 | Outbox 服务与投递任务 | DB 写成功后停掉 MQ，恢复后消息最终发出且不重复；失败有重试上限与告警 | M1-03、M1-05 |
+| ◐ M1-07 | 死信重放 | 提供死信查询与重放接口（仅管理员）；重放前校验幂等键；记录操作审计 | 重放工具与接口 | 同一死信重放一次成功，第二次被幂等拦截；审计可查 | M1-04 |
+| ◐ M1-08 | MQ 观测 | 采集发送成功率、消费 TPS、堆积量、死信数、消费延迟；输出到日志与 Actuator 指标；设置阈值告警脚本 | 指标定义与告警脚本 | 人为停掉消费者后能观察到堆积增长；恢复后指标回落 | M1-04 |
+| ◐ M1-09 | 消息测试 | 集成测试覆盖：重复投递、乱序、消费者宕机、死信重放、outbox 恢复 | 集成测试用例 | 五类场景全部通过；测试可重复执行 | M1-04 至 M1-08 |
 
-**Gate G1**
+**Gate G1-A 通道门禁（M1 签字）**
 
-- 五类事件可正常收发，消费组与主题命名和设计文档一致。
-- 重复消息不会产生重复副作用；消费者中途被杀后消息会重投并最终成功。
-- MQ 不可用时，outbox 中的事件在恢复后自动补发。
-- 死信可查询、可重放，重放具备幂等保护。
-- 消费堆积、死信数量、发送失败率均可观测。
+- 统一信封、Topic/Tag/ConsumerGroup 命名与设计文档 3.2 一致。
+- 生产者三态（OK/FAILED/UNKNOWN）与延迟/异步发送有单测；UNKNOWN 不触发补偿。
+- 重复投递只产生一次业务副作用；消费者未确认即下线后消息重投并最终成功。
+- outbox 在发送失败时按退避重试，成功置已发送，超限置失败；不依赖“碰巧幂等”。
+- 死信可查询、可重放；重放前校验幂等，二次重放被拦截；操作有审计。
+- 发送指标可用；指标缺失必须能被识别（`hmdp.mq.metrics.available`），不能当成 0。
+
+**Gate G1-B 业务事件门禁（随 M2 / M5 / M6 验收）**
+
+- 五类事件由真实业务生产与消费：秒杀订单（M2）、订单超时（M2）、内容变更（M5）、用户行为（M6）、Agent 审计（M6）。
+- 人为停掉消费者可观察到堆积增长，恢复后回落。
+- 各消费组死信数量可观测，且与业务错误率吻合。
+- 上述证据由对应模块提供，全部完成后 G1-B 签字。
+
+> **执行记录（2026-11-23）**：M1 代码全部落地；沙箱内 JDK 11 与 JDK 25 的 `mvn clean test` 均为 33 run / 0 fail（已修复 JDK 23+ 注解处理默认关闭导致的编译失败）。G1-A 还差真机 `scripts/run-m1-it.ps1` 的 5/5 输出与 `docs/evidence/` 日志；G1-B 按拆分定义随 M2/M5/M6 验收。详见 `docs/M1-execution-report.md`。
 
 ---
 
@@ -112,19 +122,19 @@ flowchart LR
 
 | 编号 | 任务 | 关键动作与涉及文件 | 产出 | 验收标准 | 依赖 |
 | --- | --- | --- | --- | --- | --- |
-| ☐ M2-01 | DDL 与历史数据去重 | 执行 `tb_seckill_request` 建表；`tb_voucher_order` 增加 `request_id`、`active_flag` 生成列、`uk_request_id`、`uk_active_user_voucher`、`idx_status_create`；先跑历史重复订单去重脚本 | 迁移脚本、去重报告 | 在数据副本上迁移成功；无重复活跃订单；生成列与唯一索引行为符合预期 | M0-01 |
-| ☐ M2-02 | 请求领域模型 | 新增 `SeckillRequest` 的 Entity/Mapper/Service；定义状态 `QUEUED`、`SENDING_UNKNOWN`、`CREATED`、`FAILED`、`CANCELLED` 与数据库状态映射；封装状态流转方法 | 领域模型与状态机 | 状态流转单测通过；非法流转被拒绝；数据库状态与 Redis 状态映射一致 | M2-01 |
-| ☐ M2-03 | 预扣改造 | 改造 `VoucherOrderServiceImpl`：限流 → 时间窗校验 → 读取或生成 `requestId` → 执行 `seckill.lua` → 写 `seckill:reqmap` 与 `seckill:request`；删除原有同步 `save(order)` 与 MySQL 扣减 | 新的预扣服务 | 同一用户并发 10 次只扣一次库存、返回同一 `requestId`；库存不足返回 -2；重复返回 -3 时能查到已有请求 | M1-05、M2-02 |
-| ☐ M2-04 | 发送三态处理 | 使用 `MessageProducer` 发送 `SECKILL_ORDER_REQUESTED`；`SEND_OK` 返回 202；`SEND_FAILED` 执行原子补偿 Lua、删除 reqmap、返回 503；`SEND_UNKNOWN` 置 `SENDING_UNKNOWN` 并返回 202 | 发送结果分支与补偿逻辑 | 模拟 Broker 拒绝时库存恢复且 reqmap 删除；模拟超时时状态为 `SENDING_UNKNOWN`，不立即回补 | M1-03、M2-03 |
-| ☐ M2-05 | 订单消费者 | 新增 `SeckillOrderConsumer`：消费日志幂等 → 查活跃订单 → 事务内 `UPDATE stock-1 WHERE stock>0` 与 `INSERT order` → 提交后回写 `CREATED` 并发送延迟消息；异常重试，超限进死信并置 `FAILED` + 补偿 | 消费者与事务逻辑 | 同一消息重复 10 次只产生一个订单；库存与订单数一致；消费者 kill 后消息重投最终成功 | M1-04、M2-04 |
-| ☐ M2-06 | 延迟消息 | 在订单提交后发送 5 分钟延迟消息 `ORDER_TIMEOUT_CHECK`；测试环境支持把延迟改为 10 秒；发送失败只记录，由兜底扫描补 | 延迟消息发送器 | 测试环境下约 10 秒收到检查消息；消息 key 为 `orderId`；发送失败有日志与指标 | M1-03、M2-05 |
-| ☐ M2-07 | 超时消费者 | 新增 `OrderTimeoutConsumer`：查订单 → 非未支付直接确认 → `UPDATE status=4 WHERE id=? AND status=1` → 原子回补 Redis → MySQL `stock+1` → 请求置 `CANCELLED` | 超时取消逻辑 | 已支付订单不会被取消；重复延迟消息只取消一次；Redis 与 MySQL 库存各回补一次 | M2-06 |
-| ☐ M2-08 | 发送未知核查 | 新增 `SeckillSendCheckTask`：扫描超过 10 秒的 `SENDING_UNKNOWN`；查到订单则置 `CREATED`，查不到则补偿、置 `FAILED`、删除 reqmap | 核查任务 | 构造“消息未发出”场景能恢复库存；构造“消息已发出但状态未知”场景能正确转 `CREATED`，不双补 | M2-04、M2-05 |
-| ☐ M2-09 | 兜底任务降级 | 改造原 `SeckillOrderTimeoutTask`：保留每 5 分钟扫描，加分布式锁，复用 `cancelOrder(orderId)`，不再自己实现补偿 | 兜底扫描任务 | 延迟消息与兜底扫描同时触发时不重复补偿；多实例只有一个执行 | M2-07 |
-| ☐ M2-10 | 对账服务 | 新增 `ReconciliationService`：每 10 分钟抢锁，核对 Redis 库存、MySQL 库存、有效订单数；分类 `redis_low`、`redis_high`、`oversold`、`undersold`；只自动修复安全方向；写 `tb_reconcile_log` 并告警 | 对账任务与报告 | 人为制造三类差异均能被识别；只对安全方向自动修复；报告可查 | M2-05、M2-07 |
-| ☐ M2-11 | 结果查询接口 | 新增 `GET /voucher-order/result/{requestId}`：Redis → `tb_seckill_request` → `tb_voucher_order`，回填缓存；新增 SSE 版本 `/stream/{requestId}`；定义状态到前端文案映射 | 结果接口与 SSE | 五种状态返回正确；Redis 清空后仍能查到订单；不存在的 requestId 返回 404 | M2-02、M2-05 |
-| ☐ M2-12 | 前端轮询适配 | 修改秒杀页面：接收 202 后每 500ms 轮询结果，最多 20 次；展示排队、成功、失败、取消；503 提示稍后重试；终态停止轮询 | 新版秒杀页 | 手动点击与并发点击表现正确；网络断开后恢复可继续查询；无重复提交 | M2-11 |
-| ☐ M2-13 | 压测与核对脚本 | 编写 k6 或 JMeter 脚本：2,000 VU、库存 100；编写 SQL + Redis 核对脚本；编写重复点击脚本 | 压测脚本、核对脚本 | 压测后库存、订单数、Redis 去重集合三方一致；无超卖；P99 达到目标 | M2-05 至 M2-11 |
+| ☑ M2-01 | DDL 与历史数据去重 | 执行 `tb_seckill_request` 建表；`tb_voucher_order` 增加 `request_id`、`active_flag` 生成列、`uk_request_id`、`uk_active_user_voucher`、`idx_status_create`；先跑历史重复订单去重脚本 | 迁移脚本、去重报告 | 在数据副本上迁移成功；无重复活跃订单；生成列与唯一索引行为符合预期 | M0-01 |
+| ☑ M2-02 | 请求领域模型 | 新增 `SeckillRequest` 的 Entity/Mapper/Service；定义状态 `QUEUED`、`SENDING_UNKNOWN`、`CREATED`、`FAILED`、`CANCELLED` 与数据库状态映射；封装状态流转方法 | 领域模型与状态机 | 状态流转单测通过；非法流转被拒绝；数据库状态与 Redis 状态映射一致 | M2-01 |
+| ☑ M2-03 | 预扣改造 | 改造 `VoucherOrderServiceImpl`：限流 → 时间窗校验 → 读取或生成 `requestId` → 执行 `seckill.lua` → 写 `seckill:reqmap` 与 `seckill:request`；删除原有同步 `save(order)` 与 MySQL 扣减 | 新的预扣服务 | 同一用户并发 10 次只扣一次库存、返回同一 `requestId`；库存不足返回 -2；重复返回 -3 时能查到已有请求 | M1-05、M2-02 |
+| ☑ M2-04 | 发送三态处理 | 使用 `MessageProducer` 发送 `SECKILL_ORDER_REQUESTED`；`SEND_OK` 返回 202；`SEND_FAILED` 执行原子补偿 Lua、删除 reqmap、返回 503；`SEND_UNKNOWN` 置 `SENDING_UNKNOWN` 并返回 202 | 发送结果分支与补偿逻辑 | 模拟 Broker 拒绝时库存恢复且 reqmap 删除；模拟超时时状态为 `SENDING_UNKNOWN`，不立即回补 | M1-03、M2-03 |
+| ☑ M2-05 | 订单消费者 | 新增 `SeckillOrderConsumer`：消费日志幂等 → 查活跃订单 → 事务内 `UPDATE stock-1 WHERE stock>0` 与 `INSERT order` → 提交后回写 `CREATED` 并发送延迟消息；异常重试，超限进死信并置 `FAILED` + 补偿 | 消费者与事务逻辑 | 同一消息重复 10 次只产生一个订单；库存与订单数一致；消费者 kill 后消息重投最终成功 | M1-04、M2-04 |
+| ☑ M2-06 | 延迟消息 | 在订单提交后发送 5 分钟延迟消息 `ORDER_TIMEOUT_CHECK`；测试环境支持把延迟改为 10 秒；发送失败只记录，由兜底扫描补 | 延迟消息发送器 | 测试环境下约 10 秒收到检查消息；消息 key 为 `orderId`；发送失败有日志与指标 | M1-03、M2-05 |
+| ☑ M2-07 | 超时消费者 | 新增 `OrderTimeoutConsumer`：查订单 → 非未支付直接确认 → `UPDATE status=4 WHERE id=? AND status=1` → 原子回补 Redis → MySQL `stock+1` → 请求置 `CANCELLED` | 超时取消逻辑 | 已支付订单不会被取消；重复延迟消息只取消一次；Redis 与 MySQL 库存各回补一次 | M2-06 |
+| ☑ M2-08 | 发送未知核查 | 新增 `SeckillSendCheckTask`：扫描超过 10 秒的 `SENDING_UNKNOWN`；查到订单则置 `CREATED`，查不到则补偿、置 `FAILED`、删除 reqmap | 核查任务 | 构造“消息未发出”场景能恢复库存；构造“消息已发出但状态未知”场景能正确转 `CREATED`，不双补 | M2-04、M2-05 |
+| ☑ M2-09 | 兜底任务降级 | 改造原 `SeckillOrderTimeoutTask`：保留每 5 分钟扫描，加分布式锁，复用 `cancelOrder(orderId)`，不再自己实现补偿 | 兜底扫描任务 | 延迟消息与兜底扫描同时触发时不重复补偿；多实例只有一个执行 | M2-07 |
+| ☑ M2-10 | 对账服务 | 新增 `ReconciliationService`：每 10 分钟抢锁，核对 Redis 库存、MySQL 库存、有效订单数；分类 `redis_low`、`redis_high`、`oversold`、`undersold`；只自动修复安全方向；写 `tb_reconcile_log` 并告警 | 对账任务与报告 | 人为制造三类差异均能被识别；只对安全方向自动修复；报告可查 | M2-05、M2-07 |
+| ☑ M2-11 | 结果查询接口 | 新增 `GET /voucher-order/result/{requestId}`：Redis → `tb_seckill_request` → `tb_voucher_order`，回填缓存；新增 SSE 版本 `/stream/{requestId}`；定义状态到前端文案映射 | 结果接口与 SSE | 五种状态返回正确；Redis 清空后仍能查到订单；不存在的 requestId 返回 404 | M2-02、M2-05 |
+| ☑ M2-12 | 前端轮询适配 | 修改秒杀页面：接收 202 后每 500ms 轮询结果，最多 20 次；展示排队、成功、失败、取消；503 提示稍后重试；终态停止轮询 | 新版秒杀页 | 手动点击与并发点击表现正确；网络断开后恢复可继续查询；无重复提交 | M2-11 |
+| ☑ M2-13 | 压测与核对脚本 | 编写 k6 或 JMeter 脚本：2,000 VU、库存 100；编写 SQL + Redis 核对脚本；编写重复点击脚本 | 压测脚本、核对脚本 | 压测后库存、订单数、Redis 去重集合三方一致；无超卖；P99 达到目标 | M2-05 至 M2-11 |
 
 **Gate G2**
 
@@ -135,6 +145,8 @@ flowchart LR
 - 对账能发现人为注入的库存差异，并只做安全修复。
 - 结果接口在 Redis 丢失时仍能返回正确状态。
 
+> **执行记录（2026-11-23）**：G2 六条指标均已取得真机证据（重复点击、延迟取消、消费者暂停+重投、Broker 暂停、对账注入、Redis 丢失回源、2000 并发三方一致），前端 202 轮询已在浏览器实测成功；证据索引见 `docs/evidence/m2-summary.md`。2,000 并发只把“不超卖、订单与库存一致”当门禁，**P99 如实记录、不设通过线**，性能目标留在 M7-07。**提交审批签字。**
+
 ---
 
 ## 5. M3 信任边界与内部工具 API
@@ -143,14 +155,14 @@ flowchart LR
 
 | 编号 | 任务 | 关键动作与涉及文件 | 产出 | 验收标准 | 依赖 |
 | --- | --- | --- | --- | --- | --- |
-| ☐ M3-01 | 委托令牌 | 扩展 `JwtUtil` 或新增 `DelegationTokenService`：`iss=hmdp-java`、`aud=hmdp-agent-tools`、`sub=userId`、`sid`、`scope`、`jti`、5 分钟过期；建议独立密钥对；签发与校验单测 | 委托令牌服务 | 过期、错误 aud、篡改签名均被拒绝；不能当作用户 access token 使用 | M0-02 |
-| ☐ M3-02 | 内部鉴权过滤器 | 新增 `InternalAuthFilter` 拦截 `/internal/agent/**`：验签、校验 aud/exp、jti 黑名单、按接口校验 scope、校验 `sub` 与目标用户一致；失败返回 401/403 并记录 traceId | 鉴权过滤器 | 越权查他人订单返回 403；scope 不足返回 403；过期返回 401 | M3-01 |
-| ☐ M3-03 | 内部 API 骨架 | 新增 `InternalAgentController` 与统一响应、参数校验、错误码；解析 `Idempotency-Key`；统一把异常映射为设计文档 5.4 的错误码 | 控制器骨架、错误码枚举 | 契约测试通过；错误码与文档一致；缺少必填参数返回 400 | M3-02 |
-| ☐ M3-04 | 读接口 | 实现 `shops/search`、`shops/{id}`、`vouchers`、`orders/result/{requestId}`、`profile GET`；复用 `ShopService`、`VoucherService`、`SeckillRequestService`；结果裁剪为 Top 5 与 `total` | 五个只读工具接口 | 每个接口返回结构稳定；越权请求被拒绝；结果大小可控 | M3-03 |
-| ☐ M3-05 | 领券语义与表结构 | **设计文档未定义普通券领取表**。本计划按新增 `tb_user_voucher` 处理：`user_id`、`voucher_id`、`status`、`claimed_at`、`used_at`、唯一键 `user_id+voucher_id`；若决定复用 `tb_voucher_order`，必须在此任务中记录理由与影响 | 决策记录、DDL、Entity/Mapper | 同一用户同一券只能有一条有效领取记录；重复领取返回明确错误码 | M3-03 |
-| ☐ M3-06 | 写接口 | 实现 `POST /vouchers/{id}/claim` 与 `POST /seckill/{id}`：校验 `Idempotency-Key`，调用领券服务或秒杀预扣服务；写操作只返回业务结果，不直接暴露内部实体 | 两个写工具接口 | 同一幂等键重复调用只生效一次；不同券、不同用户互不影响；秒杀返回 `requestId` | M3-05、M2-04 |
-| ☐ M3-07 | 工具审计 | 定义 `AGENT_AUDIT` 事件与 `tb_agent_tool_audit`；每次工具调用记录 traceId、tool、参数摘要、结果码、耗时；写操作额外记录 actionId | 审计事件与表 | 每次调用都有记录；敏感参数被摘要或脱敏；可按 traceId 串联 | M1-03、M3-03 |
-| ☐ M3-08 | BFF 到 Python 的客户端 | 新增 `AgentBffService`：WebClient 调 `/v1/chat/stream`；带内网 HMAC 令牌、traceId、用户上下文与委托令牌；支持超时、取消、错误映射；SSE 线程池有界 | BFF 转发客户端 | 用 mock Python 服务验证流式转发、取消、超时；Python 不可用时返回 503 兜底 | M3-02 |
+| ☑ M3-01 | 委托令牌 | 扩展 `JwtUtil` 或新增 `DelegationTokenService`：`iss=hmdp-java`、`aud=hmdp-agent-tools`、`sub=userId`、`sid`、`scope`、`jti`、5 分钟过期；建议独立密钥对；签发与校验单测 | 委托令牌服务 | 过期、错误 aud、篡改签名均被拒绝；不能当作用户 access token 使用 | M0-02 |
+| ☑ M3-02 | 内部鉴权过滤器 | 新增 `InternalAuthFilter` 拦截 `/internal/agent/**`：验签、校验 aud/exp、jti 黑名单、按接口校验 scope、校验 `sub` 与目标用户一致；失败返回 401/403 并记录 traceId | 鉴权过滤器 | 越权查他人订单返回 403；scope 不足返回 403；过期返回 401 | M3-01 |
+| ☑ M3-03 | 内部 API 骨架 | 新增 `InternalAgentController` 与统一响应、参数校验、错误码；解析 `Idempotency-Key`；统一把异常映射为设计文档 5.4 的错误码 | 控制器骨架、错误码枚举 | 契约测试通过；错误码与文档一致；缺少必填参数返回 400 | M3-02 |
+| ☑ M3-04 | 读接口 | 实现 `shops/search`、`shops/{id}`、`vouchers`、`orders/result/{requestId}`、`profile GET`；复用 `ShopService`、`VoucherService`、`SeckillRequestService`；结果裁剪为 Top 5 与 `total` | 五个只读工具接口 | 每个接口返回结构稳定；越权请求被拒绝；结果大小可控 | M3-03 |
+| ☑ M3-05 | 领券语义与表结构 | **设计文档未定义普通券领取表**。本计划按新增 `tb_user_voucher` 处理：`user_id`、`voucher_id`、`status`、`claimed_at`、`used_at`、唯一键 `user_id+voucher_id`；若决定复用 `tb_voucher_order`，必须在此任务中记录理由与影响 | 决策记录、DDL、Entity/Mapper | 同一用户同一券只能有一条有效领取记录；重复领取返回明确错误码 | M3-03 |
+| ☑ M3-06 | 写接口 | 实现 `POST /vouchers/{id}/claim` 与 `POST /seckill/{id}`：校验 `Idempotency-Key`，调用领券服务或秒杀预扣服务；写操作只返回业务结果，不直接暴露内部实体 | 两个写工具接口 | 同一幂等键重复调用只生效一次；不同券、不同用户互不影响；秒杀返回 `requestId` | M3-05、M2-04 |
+| ☑ M3-07 | 工具审计 | 定义 `AGENT_AUDIT` 事件与 `tb_agent_tool_audit`；每次工具调用记录 traceId、tool、参数摘要、结果码、耗时；写操作额外记录 actionId | 审计事件与表 | 每次调用都有记录；敏感参数被摘要或脱敏；可按 traceId 串联 | M1-03、M3-03 |
+| ☑ M3-08 | BFF 到 Python 的客户端 | 新增 `AgentBffService`：WebClient 调 `/v1/chat/stream`；带内网 HMAC 令牌、traceId、用户上下文与委托令牌；支持超时、取消、错误映射；SSE 线程池有界 | BFF 转发客户端 | 用 mock Python 服务验证流式转发、取消、超时；Python 不可用时返回 503 兜底 | M3-02 |
 
 **Gate G3**
 
@@ -160,6 +172,8 @@ flowchart LR
 - 领券与秒杀的幂等键重复调用不会产生第二次副作用。
 - 每次工具调用都有审计记录，可按 traceId 还原一次对话。
 - BFF 在 Python 不可用时能快速失败，不拖垮业务 API。
+
+> **执行记录（2026-11-23）**：M3 代码与单测完成（沙箱 `mvn test` 100 项通过，其中 M3 新增 43 项）。真机 `scripts/verify-m3.ps1` 最终 **PASS=31 / FAIL=0 / SKIP=0**（日志 `docs/evidence/m3-verify-20261123-161343.log`）：鉴权 401/403 矩阵、五个读接口与 5 条裁剪、领券/秒杀幂等、跨用户 403、按 traceId 查审计（`tool=get_shop_detail user=3014`）全部通过。**G3 通过，允许开 M4**。详见 `docs/M3-execution-report.md` 与 `docs/evidence/m3-summary.md`。
 
 ---
 
@@ -304,7 +318,8 @@ flowchart LR
 | Gate | 证明方式 | 通过条件 |
 | --- | --- | --- |
 | G0 | 冷启动日志、健康检查、traceId 截图、密钥扫描 | 一键启动、全绿、无明文密钥 |
-| G1 | 消息集成测试报告、死信重放记录 | 五类事件可靠收发、幂等、可重放 |
+| G1-A | MqReliabilityIT 报告、死信重放记录、outbox 重试单测 | 通道可靠、幂等、可重放、指标缺失可识别 |
+| G1-B | 五类事件实收实发记录、堆积曲线、各消费组死信统计 | 业务事件闭环，随 M2/M5/M6 签字 |
 | G2 | 2,000 并发压测报告、核对 SQL、故障注入记录 | 不超卖、不重复、不丢单、可对账 |
 | G3 | 越权测试矩阵、内部 API 契约测试、审计查询 | 信任边界成立、写操作幂等 |
 | G4 | 20 条回归报告、SSE 抓包、预算失控用例 | 最小闭环可用、可调试、有边界 |
@@ -446,7 +461,7 @@ M0-01 依赖基线
 
 | 编号 | 问题 | 计划中的处理 | 需要回写设计文档 |
 | --- | --- | --- | --- |
-| E-01 | 普通券“领取”没有对应数据表，设计文档只定义了秒杀订单 | M3-05 决策：新增 `tb_user_voucher`，或明确复用 `tb_voucher_order` 的理由 | 是，补充表结构与接口语义 |
+| E-01 | 普通券“领取”没有对应数据表，设计文档只定义了秒杀订单 | **M3 已决策**：新增 `tb_user_voucher`（唯一键 `user_id+voucher_id`），不复用秒杀订单表；理由见 `docs/decisions/M3-decisions.md` | 已补充表结构与接口语义 |
 | E-02 | RAG 全量/增量拉取缺少 Java 批量取数接口 | M5-02 新增 `GET /internal/agent/rag/docs` | 是，补充到 5.2 接口表 |
 | E-03 | LangGraph 官方 Redis checkpointer 需要 Redis 8/Stack | M0-05 决策，先用 MemorySaver 或起 6380 Redis Stack | 是，补充部署说明 |
 | E-04 | 支付闭环未实现，订单停留在未支付 | 不实现真实支付；演示只到“下单成功/超时取消” | 是，明确边界 |

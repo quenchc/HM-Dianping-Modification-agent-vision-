@@ -23,6 +23,23 @@ public class RedisConstants {
     public static final String SECKILL_USER_KEY = "seckill:user:";
     /** 秒杀令牌桶限流 key（按 IP） */
     public static final String SECKILL_RATE_LIMIT_KEY = "seckill:rate:";
+    /** 秒杀请求结果 Hash：status/orderId/reason/userId/voucherId */
+    public static final String SECKILL_REQUEST_KEY = "seckill:request:";
+    /** 用户-活动 -> requestId 映射，用于重复点击返回同一请求 */
+    public static final String SECKILL_REQMAP_KEY = "seckill:reqmap:";
+    /** 补偿幂等标记，防止多路径重复回补库存 */
+    public static final String SECKILL_COMPENSATED_KEY = "seckill:compensated:";
+    /** 请求结果缓存 TTL（分钟） */
+    public static final Long SECKILL_REQUEST_TTL_MINUTES = 30L;
+    /** 重复点击映射 TTL（分钟） */
+    public static final Long SECKILL_REQMAP_TTL_MINUTES = 10L;
+
+    /** 超时取消兜底任务锁 */
+    public static final String LOCK_ORDER_TIMEOUT = "lock:order:timeout";
+    /** 发送未知核查任务锁 */
+    public static final String LOCK_SECKILL_SEND_CHECK = "lock:seckill:send-check";
+    /** 库存对账任务锁 */
+    public static final String LOCK_RECONCILE_STOCK = "lock:reconcile:stock";
 
     /** 店铺热度 ZSet：member=shopId，score=热度分 */
     public static final String SHOP_HEAT_KEY = "shop:heat:";

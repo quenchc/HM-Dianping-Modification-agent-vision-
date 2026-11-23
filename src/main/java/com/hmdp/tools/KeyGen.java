@@ -11,25 +11,40 @@ import java.security.KeyPairGenerator;
 import java.util.Base64;
 
 /**
- * 生成 JWT RS256 密钥对到仓库之外的目录。
- * 用法：java -cp target\classes com.hmdp.tools.KeyGen [目标目录]
- * 默认目录：%USERPROFILE%\.hmdp\keys
+ * 生成 RS256 密钥对到仓库之外的目录。
+ * 用法：java -cp target\classes com.hmdp.tools.KeyGen [目标目录] [jwt|agent|all]
+ * 默认目录：%USERPROFILE%\.hmdp\keys；默认生成 jwt 与 agent 两套密钥。
+ *
+ * - jwt_private.pem / jwt_public.pem：用户 access token（M0）
+ * - agent_delegation_private.pem / agent_delegation_public.pem：委托令牌（M3）
  */
 public final class KeyGen {
 
-    private static final String PRIVATE_FILE = "jwt_private.pem";
-    private static final String PUBLIC_FILE = "jwt_public.pem";
+    private static final String JWT_PRIVATE_FILE = "jwt_private.pem";
+    private static final String JWT_PUBLIC_FILE = "jwt_public.pem";
+    private static final String AGENT_PRIVATE_FILE = "agent_delegation_private.pem";
+    private static final String AGENT_PUBLIC_FILE = "agent_delegation_public.pem";
 
     public static void main(String[] args) throws Exception {
         Path dir = args.length > 0
                 ? Paths.get(args[0])
                 : Paths.get(System.getProperty("user.home"), ".hmdp", "keys");
+        String scope = args.length > 1 ? args[1] : "all";
         Files.createDirectories(dir);
 
-        Path privatePath = dir.resolve(PRIVATE_FILE);
-        Path publicPath = dir.resolve(PUBLIC_FILE);
+        if ("jwt".equalsIgnoreCase(scope) || "all".equalsIgnoreCase(scope)) {
+            generateIfAbsent(dir, JWT_PRIVATE_FILE, JWT_PUBLIC_FILE);
+        }
+        if ("agent".equalsIgnoreCase(scope) || "all".equalsIgnoreCase(scope)) {
+            generateIfAbsent(dir, AGENT_PRIVATE_FILE, AGENT_PUBLIC_FILE);
+        }
+    }
+
+    private static void generateIfAbsent(Path dir, String privateFile, String publicFile) throws Exception {
+        Path privatePath = dir.resolve(privateFile);
+        Path publicPath = dir.resolve(publicFile);
         if (Files.isRegularFile(privatePath) && Files.isRegularFile(publicPath)) {
-            System.out.println("[KeyGen] 已存在，跳过：" + dir.toAbsolutePath());
+            System.out.println("[KeyGen] 已存在，跳过：" + privatePath.toAbsolutePath());
             return;
         }
 

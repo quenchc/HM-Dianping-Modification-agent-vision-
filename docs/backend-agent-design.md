@@ -248,7 +248,7 @@ Windows 主机
 | 层 | 现有文件 | 改造方式 |
 | --- | --- | --- |
 | 启动 | `HmDianPingApplication` | 保持 `@EnableScheduling`，新增 MQ 与异步配置 |
-| 认证 | `JwtUtil`、`DeviceSessionService`、两个拦截器 | 新增委托令牌类型与校验；BFF 复用现有 JWT |
+| 认证 | `JwtUtil`、`DeviceSessionService`、两个拦截器 | 新增 `DelegationTokenService`（独立密钥、scope、jti 黑名单）与 `InternalAuthFilter`；BFF 复用现有 JWT |
 | 商铺 | `ShopServiceImpl` | 发布内容变更事件；补空值缓存与重建锁（P1） |
 | 博客 | `BlogServiceImpl` | 发布内容变更事件；批量填充作者信息解决 N+1 |
 | 秒杀 | `VoucherOrderServiceImpl` | 拆成“预扣服务 + 消息生产 + 消费者落单” |
@@ -554,7 +554,7 @@ CREATE TABLE tb_seckill_request (
   request_id   VARCHAR(32)  NOT NULL,
   user_id      BIGINT       NOT NULL,
   voucher_id   BIGINT       NOT NULL,
-  status       TINYINT      NOT NULL COMMENT '0排队 1成功 2失败 3取消',
+  status       TINYINT      NOT NULL COMMENT '0排队 1成功 2失败 3取消 4发送未知',
   order_id     BIGINT       NULL,
   reason       VARCHAR(64)  NULL,
   created_at   DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
@@ -601,7 +601,7 @@ CREATE TABLE tb_user_preference (
   id         BIGINT AUTO_INCREMENT PRIMARY KEY,
   user_id    BIGINT       NOT NULL,
   tag        VARCHAR(64)  NOT NULL,
-  category   VARCHAR(32)  NOT NULL,
+  category   VARCHAR(32)  NULL COMMENT 'M6 画像消费补齐分类',
   weight     DECIMAL(6,4) NOT NULL DEFAULT 0,
   source     VARCHAR(32)  NOT NULL,
   evidence   VARCHAR(255) NULL,
@@ -651,19 +651,38 @@ CREATE TABLE tb_agent_message (
   KEY idx_session_created (session_id, created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- 8. 工具调用审计
+-- 8. 工具调用审计（M3 实现：用摘要代替 digest，便于按 traceId 还原）
 CREATE TABLE tb_agent_tool_audit (
-  id          BIGINT AUTO_INCREMENT PRIMARY KEY,
-  trace_id    VARCHAR(64) NOT NULL,
-  session_id  VARCHAR(32) NULL,
-  user_id     BIGINT      NOT NULL,
-  tool_name   VARCHAR(64) NOT NULL,
-  args_digest VARCHAR(64) NULL,
-  result_code VARCHAR(32) NOT NULL,
-  latency_ms  INT         NOT NULL,
-  created_at  DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  id            BIGINT AUTO_INCREMENT PRIMARY KEY,
+  trace_id      VARCHAR(64) NOT NULL,
+  user_id       BIGINT      NOT NULL,
+  session_id    VARCHAR(64) NULL,
+  tool          VARCHAR(64) NOT NULL,
+  http_method   VARCHAR(8)  NOT NULL,
+  path          VARCHAR(255) NOT NULL,
+  args_summary  VARCHAR(512) NULL COMMENT '已脱敏的查询参数/请求体摘要',
+  result_code   VARCHAR(48) NULL,
+  http_status   INT         NOT NULL,
+  latency_ms    INT         NOT NULL,
+  action_id     VARCHAR(128) NULL COMMENT '写工具的 Idempotency-Key',
+  created_at    DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   KEY idx_trace (trace_id),
-  KEY idx_user_created (user_id, created_at)
+  KEY idx_user_created (user_id, created_at),
+  KEY idx_tool_created (tool, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 8.1 普通券领取（M3 补充，对应附录 E-01）
+CREATE TABLE tb_user_voucher (
+  id         BIGINT AUTO_INCREMENT PRIMARY KEY,
+  user_id    BIGINT      NOT NULL,
+  voucher_id BIGINT      NOT NULL,
+  status     TINYINT     NOT NULL DEFAULT 1 COMMENT '1已领取 2已使用 3已过期',
+  claimed_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  used_at    DATETIME(3) NULL,
+  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+  UNIQUE KEY uk_user_voucher (user_id, voucher_id),
+  KEY idx_voucher (voucher_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- 9. RAG 文档索引状态
@@ -678,6 +697,21 @@ CREATE TABLE tb_rag_document (
   updated_at   DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
   UNIQUE KEY uk_type_source (doc_type, source_id),
   KEY idx_status_updated (status, updated_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 10. MQ 管理操作审计（M1 补充：死信查询/重放留痕）
+CREATE TABLE tb_mq_admin_audit (
+  id             BIGINT AUTO_INCREMENT PRIMARY KEY,
+  action         VARCHAR(32) NOT NULL COMMENT 'DLQ_LIST/DLQ_REPLAY',
+  consumer_group VARCHAR(64) NOT NULL,
+  event_id       VARCHAR(32) NULL,
+  message_id     VARCHAR(64) NULL,
+  operator       VARCHAR(64) NOT NULL,
+  trace_id       VARCHAR(64) NULL,
+  result         VARCHAR(32) NOT NULL,
+  created_at     DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  KEY idx_group_created (consumer_group, created_at),
+  KEY idx_event (event_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 ```
 
@@ -811,11 +845,20 @@ sequenceDiagram
 }
 ```
 
-为什么不让 Python 直接携带用户的 access token：用户令牌生命周期长、权限大，一旦进入 Python 日志或模型上下文就是长期风险；委托令牌只有 5 分钟、受众固定、scope 可裁剪、可绑定会话，泄露面小得多。委托令牌建议使用独立密钥对，不要与用户令牌共用签名密钥；本地演示可以复用，但要在文档里标注这是简化。Java 内部工具在每个接口上校验 scope，例如 `claim` 需要 `tools:write`，只读工具只发 `tools:read`，画像写入单独使用 `tools:profile`。scope 按会话模式裁剪：只读模式只发 `tools:read`；交互模式带 `tools:write`，但写工具仍必须经过人工确认；`tools:profile` 仅在允许更新画像时授予。
+为什么不让 Python 直接携带用户的 access token：用户令牌生命周期长、权限大，一旦进入 Python 日志或模型上下文就是长期风险；委托令牌只有 5 分钟、受众固定、scope 可裁剪、可绑定会话，泄露面小得多。委托令牌使用独立密钥对（`agent_delegation_private.pem` / `agent_delegation_public.pem`），不与用户令牌共用签名密钥；两套令牌互相校验不通过。Java 内部工具在每个接口上校验 scope，例如 `claim` 需要 `tools:write`，只读工具只发 `tools:read`，画像写入单独使用 `tools:profile`。scope 按会话模式裁剪：只读模式只发 `tools:read`；交互模式带 `tools:write`，但写工具仍必须经过人工确认；`tools:profile` 仅在允许更新画像时授予。
+
+**M3 实现补充**：令牌额外带 `typ=delegation`，防止被当成其他类型令牌使用；`jti` 写入 Redis 黑名单（`agent:delegation:blacklist:{jti}`，TTL 到过期为止），BFF 在 SSE 连接结束时撤销；任何内部接口未标注 `@RequireScope` 一律拒绝（fail-closed）。
 
 Python 对 Java 的请求统一带 `X-Trace-Id`、`X-Session-Id`、`Authorization: Bearer <delegation>`。Java 的 `InternalAuthFilter` 先从令牌取 `sub`，再与请求中的用户参数比对，**任何情况下都不信任工具参数里的 userId**。这是防止模型被诱导“查别人的订单”的最后一道闸门。
 
-Java → Python 的内网调用使用 `X-Internal-Token`（HMAC + 时间戳 + nonce，防重放），Python 只监听本机回环地址。两层保护的原因是：内网不等于可信，端口写错、容器网络配置错误都可能把服务暴露出去。
+Java → Python 的内网调用使用 HMAC 签名（M3-08）：请求头带 `X-Internal-Timestamp`（秒）、`X-Internal-Nonce`（16 字节随机 hex）、`X-Internal-Signature`，算法为：
+
+```text
+payload   = METHOD \n PATH \n timestamp \n nonce \n sha256Hex(body)
+signature = hex(HMAC-SHA256(AGENT_INTERNAL_TOKEN, payload))
+```
+
+Python 侧（M4-02）必须校验时间窗（建议 ±300 秒）并缓存 nonce 防重放。Python 只监听本机回环地址。两层保护的原因是：内网不等于可信，端口写错、容器网络配置错误都可能把服务暴露出去。
 
 ### 4.3 请求生命周期
 
@@ -1242,25 +1285,33 @@ Java 内部工具接口：
 | GET | `/internal/agent/profile` | `tools:read` | — |
 | PUT | `/internal/agent/profile` | `tools:profile` | `Idempotency-Key` |
 
+说明：M3 实现前七个接口；`PUT /profile` 属于 M6 画像写入，M3 只预留 scope 与错误码。
+
 写接口示例：
 
 ```http
 POST /internal/agent/seckill/2001
 Authorization: Bearer <delegation-token>
-X-Idempotency-Key: act-7f2a
+Idempotency-Key: act-7f2a
 X-Trace-Id: b7f1c2d3
 Content-Type: application/json
 
-{ "voucherId": 2001 }
+{}
 ```
 
-```json
+```http
+HTTP/1.1 202 Accepted
+X-Internal-Code: OK
+
 {
-  "code": 202,
+  "code": "OK",
   "message": "已进入排队",
-  "data": { "requestId": "r-8f3c2a1b", "status": "QUEUED" }
+  "data": { "requestId": "r-8f3c2a1b", "status": "QUEUED", "statusText": "排队中" },
+  "traceId": "b7f1c2d3"
 }
 ```
+
+统一响应约定（M3）：`code` 一律使用字符串错误码（见 5.4），HTTP 状态单独表达语义；成功为 `OK`，202 只表示“已受理”；业务性拒绝（库存不足、重复领取）返回 HTTP 200 + 明确 code，避免 Python 当成可重试故障。写接口必须在 Redis 保存 `Idempotency-Key → 最终响应` 24 小时，同一 key 直接回放，不产生第二次副作用。响应头 `X-Internal-Code` 与 body 的 code 一致，便于审计拦截器与脚本读取。
 
 ### 5.3 MQ 消息示例
 
@@ -1351,6 +1402,14 @@ Content-Type: application/json
 | `SECKILL_SOLD_OUT` | 200 | 库存不足 | 否 |
 | `SECKILL_DUPLICATE` | 200 | 重复下单 | 否 |
 | `OUT_OF_SCOPE` | 200 | 超出服务范围 | 否 |
+| `NOT_FOUND` | 404 | 通用资源不存在（M3 补充） | 否 |
+| `ORDER_NOT_FOUND` | 404 | 秒杀请求不存在（M3 补充） | 否 |
+| `VOUCHER_NOT_FOUND` | 404 | 券不存在或已失效（M3 补充） | 否 |
+| `VOUCHER_NOT_CLAIMABLE` | 200 | 券不可领取（M3 补充，业务拒绝） | 否 |
+| `VOUCHER_ALREADY_CLAIMED` | 200 | 同一用户已领取该券（M3 补充） | 否 |
+| `VOUCHER_IS_SECKILL` | 200 | 秒杀券不能走普通领取（M3 补充） | 否 |
+| `BUSINESS_REJECTED` | 200 | 其他业务性拒绝（M3 补充） | 否 |
+| `INTERNAL_ERROR` | 500 | 内部接口未分类异常（M3 补充） | 视情况 |
 
 ---
 
@@ -2114,6 +2173,36 @@ M0 阶段使用 LangGraph 的 `MemorySaver`，不引入 Redis Stack。理由：�
 **F.4 基础设施与本地路径**
 
 RocketMQ 使用 NameServer `9876`、Broker `10909/10911`，`brokerIP1=127.0.0.1`，不启用 Proxy；broker 在容器内通过 `NAMESRV_ADDR` 发现 NameServer。Qdrant 使用 `6333/6334` 并挂载持久化卷。图片上传目录由 `SystemConstants` 常量改为 `IMAGE_UPLOAD_DIR` 配置，默认指向 Nginx 的 `html/hmdp/imgs`。
+
+## 附录 G：M2 落地补充（2026-11-23）
+
+**G.1 发送未知状态**
+
+`tb_seckill_request.status` 增加 `4 = 发送未知`，与 QUEUED(0) 分开存储，便于 `SeckillSendCheckTask` 按状态扫描。Redis Hash 中仍使用枚举名 `SENDING_UNKNOWN`，结果接口对前端返回同名状态。
+
+**G.2 对账基线与安全修复方向**
+
+`tb_seckill_voucher` 新增 `initial_stock`，首次迁移时按 `当前库存 + 有效订单数` 回填。对账分类为 `OK / REDIS_LOW / REDIS_HIGH / OVER_SOLD / MYSQL_MISMATCH`；只有 `REDIS_LOW` 允许自动修复（把 Redis 补到 MySQL，不会超卖），`REDIS_HIGH` 与超卖只告警，不自动扣减。
+
+**G.3 迁移版本化**
+
+`DbMigrationRunner` 增加 `tb_schema_version`，按 `V*.sql` 顺序执行并记录。V1 幂等建表、V2 建秒杀结果/对账表、V3 增加初始库存、V4 增加订单约束、V5 逐列修复订单约束（V4 整条 ALTER 遇到已存在列会被跳过）。V4/V5 执行前检查历史重复活跃订单，存在重复时启动失败并提示先执行 `docs/sql/m2-dedup-voucher-order.sql`。迁移脚本按 UTF-8 读取，逐条执行，对 1050/1060/1061 容忍跳过，允许部分 DDL 成功后中断的库续跑。
+
+**G.4 接单接口语义**
+
+`POST /voucher-order/seckill/{id}` 返回：202 已受理（QUEUED 或 SENDING_UNKNOWN）、503 明确发送失败、429 限流、200 + success=false 业务校验失败。前端收到 202 后每 500ms 轮询 `/voucher-order/result/{requestId}`，最多 20 次；SSE 版本为 `/voucher-order/stream/{requestId}`，Nginx 对该路径关闭 `proxy_buffering`。
+
+**G.5 补偿幂等**
+
+所有 Redis 库存回补前先抢占 `seckill:compensated:{scope}`（请求或订单维度，TTL 1 小时），避免发送失败、消费失败、发送未知核查、超时取消、对账多路径重复 INCR。MySQL 侧的取消以 `UPDATE ... WHERE id=? AND status=1` 的 CAS 为唯一闸门。
+
+**G.6 Redis 库存自愈**
+
+`seckill.lua` 在库存 key 不存在时仍返回 -1，但接口层在预扣前调用 `SeckillStockService.ensureStock`：key 缺失时按 `tb_seckill_voucher.stock` 用 `setIfAbsent` 重建（TTL 2 天），并在 `ApplicationReadyEvent` 预热所有未结束活动。对账增加 `MISSING` 分类：key 缺失时重建并记录 `REBUILT`/`ALERT`，不再当作 OK 静默跳过。
+
+**G.7 前端源码副本**
+
+改过的 `shop-detail.html` 在仓库 `frontend/hmdp/` 保留一份副本，部署时覆盖到 `nginx/html/hmdp/shop-detail.html`；`frontend/README.md` 记录部署位置与依赖的 Nginx 配置。
 
 <!-- END -->
 
