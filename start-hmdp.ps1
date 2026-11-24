@@ -181,6 +181,34 @@ function Save-DbPassword([string]$plain) {
     $env:DB_PASSWORD = $plain
 }
 
+function Save-EnvValue([string]$Key, [string]$Value) {
+    $lines = @(Get-Content -Path $EnvFile)
+    $output = @()
+    $found = $false
+    foreach ($line in $lines) {
+        if ($line.StartsWith("$Key=")) {
+            $output += ("$Key=" + $Value)
+            $found = $true
+        }
+        else {
+            $output += $line
+        }
+    }
+    if (-not $found) {
+        $output += ("$Key=" + $Value)
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllLines($EnvFile, $output, $utf8NoBom)
+    [Environment]::SetEnvironmentVariable($Key, $Value, "Process")
+}
+
+# M4：Java BFF 与 Python 共用的内网 HMAC 密钥；缺失时自动生成并写入本地 env（不入库）
+if (-not $env:AGENT_INTERNAL_TOKEN) {
+    $newToken = ([guid]::NewGuid().ToString("N") + [guid]::NewGuid().ToString("N"))
+    Save-EnvValue "AGENT_INTERNAL_TOKEN" $newToken
+    Write-Host "   已生成 AGENT_INTERNAL_TOKEN 并写入 $EnvFile" -ForegroundColor Green
+}
+
 if ($DbPassword) {
     Save-DbPassword $DbPassword
 }
@@ -417,6 +445,11 @@ if ($SkipPython) {
             Stop-Process -Id $oldAgent -Force
             Start-Sleep -Seconds 1
         }
+    }
+
+    if (-not $env:DEEPSEEK_API_KEY -and $env:LLM_MODE -ne "mock") {
+        Write-Host "   未配置 DEEPSEEK_API_KEY：本次以 LLM_MODE=mock 启动；填 Key 后重启即可用真实模型" -ForegroundColor Yellow
+        $env:LLM_MODE = "mock"
     }
 
     Start-Process -FilePath $Py -ArgumentList @(

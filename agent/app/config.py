@@ -2,12 +2,17 @@
 
 约定：
 - 密钥只从环境变量 / 本地 .env 读取，日志中不打印；
-- 同一个变量名同时供 Java 与 Python 使用（见 config/hmdp.env.example）；
-- 默认值保证“没有密钥也能启动”，真正的 Key 校验在 M4-02 实现。
+- Java 与 Python 共用 `%USERPROFILE%\\.hmdp\\hmdp.env`（start-hmdp.ps1 注入）；
+- `llm_mode=real` 时启动校验 DeepSeek Key，缺失直接给出可读错误；mock 模式不要求 Key；
+- M4 的 checkpointer 固定 MemorySaver，Redis Stack 留到后续阶段。
 """
 
-from functools import lru_cache
+from __future__ import annotations
 
+from functools import lru_cache
+from typing import Literal
+
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -28,26 +33,62 @@ class Settings(BaseSettings):
     # Java 内部工具 API
     java_base_url: str = "http://127.0.0.1:8081"
     agent_internal_token: str = ""
+    internal_max_skew_seconds: int = 300
+    nonce_cache_ttl_seconds: int = 600
+    java_connect_timeout_ms: int = 300
+    java_read_timeout_ms: int = 1500
+    java_max_retries: int = 1
 
-    # 向量库
+    # 向量库（M5 使用）
     qdrant_url: str = "http://127.0.0.1:6333"
     qdrant_collection: str = "hmdp_knowledge_current"
 
     # 模型
+    llm_mode: Literal["real", "mock"] = "real"
+    # 高频意图/规划走规则快路径，LLM 只处理长尾；关闭后退回全模型路由（延迟更高）
+    fast_path_enabled: bool = True
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-chat"
+    llm_timeout_seconds: float = 15.0
+    llm_max_retries: int = 1
     dashscope_api_key: str = ""
     embedding_model: str = "text-embedding-v3"
     rerank_model: str = "gte-rerank"
 
-    # 运行形态
-    llm_mode: str = "real"  # real | mock
+    # 图预算（与设计文档 4.4.3 一致）
+    graph_max_steps: int = 8
+    graph_max_tool_calls: int = 6
+    graph_max_llm_calls: int = 4
+    graph_max_wall_seconds: float = 20.0
+    graph_max_tokens: int = 16_000
+
+    # 输入/输出防护
+    chat_max_chars: int = 2000
+    output_max_chars: int = 2000
+    tool_timeout_seconds: float = 1.5
+
     # M0-05 决策：先 MemorySaver；需要跨重启恢复时再切 redis（6380 Redis Stack）
-    checkpoint_backend: str = "memory"  # memory | redis
+    checkpoint_backend: Literal["memory", "redis"] = "memory"
     checkpoint_redis_url: str = "redis://127.0.0.1:6380/0"
+
+    @model_validator(mode="after")
+    def _validate(self) -> Settings:
+        if self.llm_mode == "real" and not self.deepseek_api_key.strip():
+            raise ValueError(
+                "LLM_MODE=real 但 DEEPSEEK_API_KEY 为空："
+                "请在 %USERPROFILE%\\.hmdp\\hmdp.env 填写 Key，或设置 LLM_MODE=mock 跑离线链路"
+            )
+        if self.checkpoint_backend != "memory":
+            raise ValueError("M4 只支持 MemorySaver（CHECKPOINT_BACKEND=memory）；Redis Stack 留到后续阶段")
+        return self
 
 
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def reset_settings_cache() -> None:
+    """测试用：修改环境变量后重新加载配置。"""
+    get_settings.cache_clear()

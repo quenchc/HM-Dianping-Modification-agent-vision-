@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=0">
+  <title>城觅探店助手</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --card: #ffffff;
+      --primary: #ff6633;
+      --text: #222;
+      --muted: #888;
+      --border: #ebecef;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      justify-content: center;
+    }
+    .app {
+      width: 100%;
+      max-width: 720px;
+      height: 100vh;
+      height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+    }
+    .header {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 14px;
+      background: var(--card);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 2;
+    }
+    .header .title { font-size: 16px; font-weight: 600; flex: 1; }
+    .header a, .header button {
+      font-size: 13px;
+      color: var(--primary);
+      background: none;
+      border: 1px solid var(--primary);
+      border-radius: 16px;
+      padding: 4px 10px;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .messages {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding: 14px 12px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      -webkit-overflow-scrolling: touch;
+    }
+    .bubble {
+      max-width: 82%;
+      padding: 9px 12px;
+      border-radius: 14px;
+      line-height: 1.55;
+      font-size: 15px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      animation: fade .18s ease-out;
+    }
+    @keyframes fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+    .bubble.user {
+      align-self: flex-end;
+      background: var(--primary);
+      color: #fff;
+      border-bottom-right-radius: 4px;
+    }
+    .bubble.assistant {
+      align-self: flex-start;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-bottom-left-radius: 4px;
+    }
+    .bubble.error { background: #fff2f0; border-color: #ffccc7; color: #b42318; }
+    .meta { font-size: 11px; color: var(--muted); margin-top: 4px; }
+    .tool-status {
+      align-self: flex-start;
+      font-size: 12px;
+      color: var(--muted);
+      padding: 2px 6px;
+      display: none;
+    }
+    .tool-status.show { display: block; }
+    .welcome {
+      margin: auto;
+      text-align: center;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.8;
+      padding: 20px;
+    }
+    .welcome strong { color: var(--text); display: block; font-size: 17px; margin-bottom: 6px; }
+    .composer {
+      flex: 0 0 auto;
+      display: flex;
+      gap: 8px;
+      align-items: flex-end;
+      padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+      background: var(--card);
+      border-top: 1px solid var(--border);
+    }
+    .composer textarea {
+      flex: 1;
+      resize: none;
+      max-height: 96px;
+      min-height: 40px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      font-size: 15px;
+      font-family: inherit;
+      outline: none;
+      background: #fafafa;
+    }
+    .composer textarea:focus { border-color: var(--primary); background: #fff; }
+    .composer button {
+      flex: 0 0 auto;
+      height: 40px;
+      padding: 0 16px;
+      border: none;
+      border-radius: 12px;
+      background: var(--primary);
+      color: #fff;
+      font-size: 15px;
+      cursor: pointer;
+    }
+    .composer button:disabled { opacity: .5; cursor: not-allowed; }
+    .retry {
+      align-self: flex-start;
+      font-size: 13px;
+      color: var(--primary);
+      background: none;
+      border: none;
+      padding: 2px 4px;
+      cursor: pointer;
+    }
+    @media (max-width: 360px) {
+      .bubble { max-width: 88%; font-size: 14px; }
+      .composer button { padding: 0 12px; }
+      .header { padding: 10px; }
+    }
+  </style>
+</head>
+<body>
+<div class="app">
+  <div class="header">
+    <div class="title">城觅探店助手</div>
+    <button id="newChat" type="button">新对话</button>
+    <a href="/index.html">回首页</a>
+  </div>
+  <div class="messages" id="messages">
+    <div class="welcome" id="welcome">
+      <strong>想吃什么？</strong>
+      试试「附近人均 100 以内的火锅」<br>
+      也可以问某家店的地址、营业时间或优惠券
+    </div>
+  </div>
+  <div class="tool-status" id="toolStatus"></div>
+  <div class="composer">
+    <textarea id="input" rows="1" maxlength="2000" placeholder="问问我，比如：附近有什么火锅"></textarea>
+    <button id="send" type="button">发送</button>
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+
+  var messagesEl = document.getElementById("messages");
+  var welcomeEl = document.getElementById("welcome");
+  var inputEl = document.getElementById("input");
+  var sendBtn = document.getElementById("send");
+  var newChatBtn = document.getElementById("newChat");
+  var toolStatusEl = document.getElementById("toolStatus");
+
+  var sessionId = null;
+  var sending = false;
+  var lastText = null;
+  var token = sessionStorage.getItem("token") || sessionStorage.getItem("accessToken");
+
+  function escapeHtml(text) {
+    return String(text == null ? "" : text)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function scrollToBottom() {
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  function hideWelcome() {
+    if (welcomeEl) {
+      welcomeEl.remove();
+      welcomeEl = null;
+    }
+  }
+
+  function addBubble(role, text) {
+    hideWelcome();
+    var bubble = document.createElement("div");
+    bubble.className = "bubble " + role;
+    bubble.textContent = text || "";
+    messagesEl.appendChild(bubble);
+    scrollToBottom();
+    return bubble;
+  }
+
+  function addError(text, retryText) {
+    hideWelcome();
+    var bubble = addBubble("assistant error", text);
+    if (retryText) {
+      var button = document.createElement("button");
+      button.className = "retry";
+      button.type = "button";
+      button.textContent = "重试";
+      button.addEventListener("click", function () {
+        bubble.remove();
+        if (button.parentNode) button.parentNode.removeChild(button);
+        send(retryText);
+      });
+      messagesEl.appendChild(button);
+    }
+    return bubble;
+  }
+
+  function setToolStatus(text) {
+    if (!text) {
+      toolStatusEl.classList.remove("show");
+      toolStatusEl.textContent = "";
+      return;
+    }
+    toolStatusEl.textContent = text;
+    toolStatusEl.classList.add("show");
+    scrollToBottom();
+  }
+
+  function parseBlock(block) {
+    var event = "message";
+    var dataLines = [];
+    block.split(/\r?\n/).forEach(function (line) {
+      if (line.indexOf("event:") === 0) event = line.slice(6).trim();
+      else if (line.indexOf("data:") === 0) dataLines.push(line.slice(5).replace(/^ /, ""));
+    });
+    var data = null;
+    if (dataLines.length) {
+      try { data = JSON.parse(dataLines.join("\n")); } catch (e) { data = null; }
+    }
+    return { event: event, data: data };
+  }
+
+  function handleEvent(event, data, ctx) {
+    if (event === "meta") {
+      if (data && data.messageId) ctx.messageId = data.messageId;
+      if (data && data.sessionId) sessionId = data.sessionId;
+      return;
+    }
+    if (event === "tool_start") {
+      setToolStatus((data && data.displayName) || "正在查询");
+      return;
+    }
+    if (event === "tool_end") {
+      setTimeout(function () { setToolStatus(""); }, 300);
+      return;
+    }
+    if (event === "delta") {
+      var text = data && data.text ? data.text : "";
+      ctx.answer += text;
+      ctx.bubble.textContent = ctx.answer;
+      scrollToBottom();
+      return;
+    }
+    if (event === "error") {
+      ctx.failed = true;
+      setToolStatus("");
+      var message = (data && data.message) || "助手暂时不可用";
+      if (!ctx.answer) {
+        ctx.bubble.remove();
+        addError(message, lastText);
+      } else {
+        ctx.bubble.textContent = ctx.answer + "\n\n（生成中断：" + message + "）";
+      }
+      return;
+    }
+    if (event === "done") {
+      setToolStatus("");
+      if (!ctx.answer) {
+        ctx.bubble.textContent = "（没有生成内容，请换个问法试试）";
+      }
+      ctx.done = true;
+    }
+  }
+
+  async function send(text) {
+    if (sending) return;
+    var message = (text || "").trim();
+    if (!message) return;
+    if (!token) {
+      addError("请先登录后再使用探店助手。", null);
+      return;
+    }
+    lastText = message;
+    sending = true;
+    sendBtn.disabled = true;
+    inputEl.value = "";
+    inputEl.style.height = "auto";
+    addBubble("user", message);
+    var bubble = addBubble("assistant", "正在思考…");
+    var ctx = { bubble: bubble, answer: "", done: false, failed: false, messageId: null };
+
+    var clientMessageId = "c-" + Date.now() + "-" + Math.random().toString(16).slice(2, 8);
+    try {
+      var response = await fetch("/api/agent/chat", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + token
+        },
+        body: JSON.stringify({
+          sessionId: sessionId,
+          message: message,
+          clientMessageId: clientMessageId
+        })
+      });
+
+      if (!response.ok) {
+        var errorBody = {};
+        try { errorBody = await response.json(); } catch (e) { /* ignore */ }
+        bubble.remove();
+        if (response.status === 401) {
+          addError("登录已过期，请重新登录。", null);
+        } else if (response.status === 429) {
+          addError("说得太快了，休息一下再试。", message);
+        } else {
+          addError((errorBody && errorBody.errorMsg) || "请求失败，请稍后重试。", message);
+        }
+        return;
+      }
+
+      bubble.textContent = "";
+      var reader = response.body.getReader();
+      var decoder = new TextDecoder("utf-8");
+      var buffer = "";
+      while (true) {
+        var chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        var index;
+        while ((index = buffer.indexOf("\n\n")) >= 0) {
+          var block = buffer.slice(0, index);
+          buffer = buffer.slice(index + 2);
+          if (!block.trim()) continue;
+          var parsed = parseBlock(block);
+          if (parsed.data) handleEvent(parsed.event, parsed.data, ctx);
+        }
+      }
+      if (!ctx.done && !ctx.failed) {
+        if (!ctx.answer) bubble.textContent = "（连接结束，没有收到回答）";
+      }
+    } catch (err) {
+      bubble.remove();
+      addError("网络异常，回答可能中断。", message);
+    } finally {
+      sending = false;
+      sendBtn.disabled = false;
+      setToolStatus("");
+      scrollToBottom();
+    }
+  }
+
+  function renderHistory(items) {
+    if (!items || !items.length) return;
+    items.forEach(function (item) {
+      addBubble(item.role === "user" ? "user" : "assistant", item.content);
+    });
+    scrollToBottom();
+  }
+
+  async function loadLatestSession() {
+    if (!token) return;
+    try {
+      var resp = await fetch("/api/agent/sessions", {
+        headers: { "Authorization": "Bearer " + token }
+      });
+      if (!resp.ok) return;
+      var body = await resp.json();
+      var sessions = (body && body.data) || [];
+      if (!sessions.length) return;
+      sessionId = sessions[0].sessionId;
+      var historyResp = await fetch("/api/agent/sessions/" + encodeURIComponent(sessionId) + "/messages?limit=100", {
+        headers: { "Authorization": "Bearer " + token }
+      });
+      if (!historyResp.ok) return;
+      var historyBody = await historyResp.json();
+      renderHistory((historyBody && historyBody.data) || []);
+    } catch (e) {
+      /* 历史加载失败不阻塞新对话 */
+    }
+  }
+
+  sendBtn.addEventListener("click", function () { send(inputEl.value); });
+  inputEl.addEventListener("keydown", function (event) {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      send(inputEl.value);
+    }
+  });
+  inputEl.addEventListener("input", function () {
+    inputEl.style.height = "auto";
+    inputEl.style.height = Math.min(inputEl.scrollHeight, 96) + "px";
+  });
+  newChatBtn.addEventListener("click", function () {
+    sessionId = null;
+    sending = false;
+    sendBtn.disabled = false;
+    messagesEl.innerHTML = "";
+    var welcome = document.createElement("div");
+    welcome.className = "welcome";
+    welcome.id = "welcome";
+    welcome.innerHTML = "<strong>想吃什么？</strong>试试「附近人均 100 以内的火锅」<br>也可以问某家店的地址、营业时间或优惠券";
+    messagesEl.appendChild(welcome);
+    welcomeEl = welcome;
+  });
+
+  loadLatestSession();
+})();
+</script>
+</body>
+</html>

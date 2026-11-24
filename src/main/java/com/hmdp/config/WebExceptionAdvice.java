@@ -1,10 +1,14 @@
 package com.hmdp.config;
 
+import com.hmdp.agent.AgentForbiddenException;
+import com.hmdp.agent.AgentRateLimitException;
 import com.hmdp.dto.Result;
 import com.hmdp.seckill.SeckillAccessDeniedException;
 import com.hmdp.seckill.SeckillUnauthorizedException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.ResponseEntity;
+import org.springframework.validation.FieldError;
+import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
@@ -20,6 +24,30 @@ public class WebExceptionAdvice {
     @ExceptionHandler(SeckillAccessDeniedException.class)
     public ResponseEntity<Result> handleAccessDenied(SeckillAccessDeniedException e) {
         return ResponseEntity.status(403).body(Result.fail("无权查看该请求"));
+    }
+
+    @ExceptionHandler(AgentForbiddenException.class)
+    public ResponseEntity<Result> handleAgentForbidden(AgentForbiddenException e) {
+        log.warn("会话越权 userId={} sessionId={}", e.getUserId(), e.getSessionId());
+        return ResponseEntity.status(403).body(Result.fail("无权访问该会话"));
+    }
+
+    @ExceptionHandler(AgentRateLimitException.class)
+    public ResponseEntity<Result> handleAgentRateLimit(AgentRateLimitException e) {
+        return ResponseEntity.status(429).body(Result.fail(e.getMessage()));
+    }
+
+    @ExceptionHandler(com.hmdp.agent.AgentUnavailableException.class)
+    public ResponseEntity<Result> handleAgentUnavailable(com.hmdp.agent.AgentUnavailableException e) {
+        log.warn("Agent 不可用：{}", e.getMessage());
+        return ResponseEntity.status(503).body(Result.fail(e.getMessage()));
+    }
+
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    public ResponseEntity<Result> handleValidation(MethodArgumentNotValidException e) {
+        FieldError error = e.getBindingResult().getFieldError();
+        String message = error == null ? "参数不合法" : error.getDefaultMessage();
+        return ResponseEntity.badRequest().body(Result.fail(message));
     }
 
     @ExceptionHandler(IllegalArgumentException.class)

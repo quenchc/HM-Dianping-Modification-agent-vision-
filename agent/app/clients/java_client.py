@@ -1,0 +1,244 @@
+"""Java 内部工具 API 客户端（M4-04）。
+
+只读请求失败重试 1 次；写请求不重试（M4 暂不接写工具）。
+每个工具独立熔断：连续 3 次 5xx/超时后打开 5 秒，期间快速失败。
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+from ..domain import ToolResult
+
+
+@dataclass(frozen=True)
+class ToolContext:
+    user_id: int
+    session_id: str
+    trace_id: str
+    delegation_token: str
+
+
+class JavaToolClient:
+    def __init__(
+        self,
+        base_url: str,
+        connect_timeout_ms: int = 300,
+        read_timeout_ms: int = 1500,
+        max_retries: int = 1,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._max_retries = max_retries
+        self._timeout = httpx.Timeout(
+            connect=connect_timeout_ms / 1000,
+            read=read_timeout_ms / 1000,
+            write=read_timeout_ms / 1000,
+            pool=read_timeout_ms / 1000,
+        )
+        self._client = httpx.AsyncClient(
+            base_url=self._base_url,
+            timeout=self._timeout,
+            transport=transport,
+            trust_env=False,
+        )
+        self._failures: dict[str, int] = {}
+        self._open_until: dict[str, float] = {}
+        self._failure_threshold = 3
+        self._open_seconds = 5.0
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def search_shops(self, ctx: ToolContext, arguments: dict[str, Any]) -> ToolResult:
+        params = {
+            "keyword": arguments.get("keyword"),
+            "typeId": arguments.get("type_id"),
+            "maxAvgPrice": arguments.get("max_avg_price"),
+            "sortBy": arguments.get("sort_by"),
+            "page": arguments.get("page", 1),
+            "x": arguments.get("x"),
+            "y": arguments.get("y"),
+        }
+        return await self._get("search_shops", "/internal/agent/shops/search", ctx, params, arguments)
+
+    async def get_shop_detail(self, ctx: ToolContext, arguments: dict[str, Any]) -> ToolResult:
+        shop_id = arguments.get("shop_id")
+        return await self._get("get_shop_detail", f"/internal/agent/shops/{shop_id}", ctx, None, arguments)
+
+    async def list_vouchers(self, ctx: ToolContext, arguments: dict[str, Any]) -> ToolResult:
+        params = {
+            "shopId": arguments.get("shop_id"),
+            "voucherId": arguments.get("voucher_id"),
+            "limit": arguments.get("limit", 5),
+        }
+        return await self._get("list_vouchers", "/internal/agent/vouchers", ctx, params, arguments)
+
+    async def get_profile(self, ctx: ToolContext, limit: int = 8) -> ToolResult:
+        return await self._get(
+            "get_profile", "/internal/agent/profile", ctx, {"limit": limit}, {"limit": limit}
+        )
+
+    async def _get(
+        self,
+        tool: str,
+        path: str,
+        ctx: ToolContext,
+        params: dict[str, Any] | None,
+        arguments: dict[str, Any],
+    ) -> ToolResult:
+        if self._is_open(tool):
+            return ToolResult(
+                tool=tool,
+                ok=False,
+                code="TOOL_CIRCUIT_OPEN",
+                message="工具暂时不可用（熔断中）",
+                retryable=True,
+                arguments=arguments,
+            )
+
+        clean_params = {key: value for key, value in (params or {}).items() if value is not None}
+        headers = {
+            "Authorization": f"Bearer {ctx.delegation_token}",
+            "X-Trace-Id": ctx.trace_id,
+            "X-Session-Id": ctx.session_id,
+            "X-User-Id": str(ctx.user_id),
+        }
+        started = time.perf_counter()
+        last_error: ToolResult | None = None
+        attempts = 1 + max(0, self._max_retries)
+        for attempt in range(attempts):
+            try:
+                response = await self._client.get(path, params=clean_params, headers=headers)
+                latency = int((time.perf_counter() - started) * 1000)
+                result = self._to_result(tool, response, arguments, latency)
+                if result.ok or not result.retryable or attempt == attempts - 1:
+                    self._record(tool, result)
+                    return result
+                last_error = result
+            except httpx.TimeoutException:
+                last_error = ToolResult(
+                    tool=tool,
+                    ok=False,
+                    code="TOOL_TIMEOUT",
+                    message="工具调用超时",
+                    latency_ms=int((time.perf_counter() - started) * 1000),
+                    retryable=True,
+                    arguments=arguments,
+                )
+            except httpx.HTTPError as exc:
+                last_error = ToolResult(
+                    tool=tool,
+                    ok=False,
+                    code="TOOL_UNAVAILABLE",
+                    message=f"工具调用失败：{exc.__class__.__name__}",
+                    latency_ms=int((time.perf_counter() - started) * 1000),
+                    retryable=True,
+                    arguments=arguments,
+                )
+            await _sleep_before_retry(attempt)
+        assert last_error is not None
+        self._record(tool, last_error)
+        return last_error
+
+    def _to_result(
+        self, tool: str, response: httpx.Response, arguments: dict[str, Any], latency: int
+    ) -> ToolResult:
+        status = response.status_code
+        try:
+            body = response.json()
+        except json.JSONDecodeError:
+            body = {}
+        code = body.get("code") or f"HTTP_{status}"
+        message = body.get("message") or response.text[:200]
+        if status == 200 and code == "OK":
+            return ToolResult(
+                tool=tool,
+                ok=True,
+                code="OK",
+                message=message,
+                data=body.get("data"),
+                latency_ms=latency,
+                arguments=arguments,
+            )
+        if status in (401, 403):
+            return ToolResult(
+                tool=tool,
+                ok=False,
+                code="TOOL_UNAUTHORIZED" if status == 403 else "UNAUTHORIZED",
+                message=message or "委托令牌无效或 scope 不足",
+                latency_ms=latency,
+                retryable=False,
+                arguments=arguments,
+            )
+        if status == 404:
+            return ToolResult(
+                tool=tool,
+                ok=False,
+                code=code or "NOT_FOUND",
+                message=message or "资源不存在",
+                latency_ms=latency,
+                retryable=False,
+                arguments=arguments,
+            )
+        if status == 429:
+            return ToolResult(
+                tool=tool,
+                ok=False,
+                code="RATE_LIMITED",
+                message=message or "请求过于频繁",
+                latency_ms=latency,
+                retryable=True,
+                arguments=arguments,
+            )
+        if status >= 500:
+            return ToolResult(
+                tool=tool,
+                ok=False,
+                code=code if code != "OK" else "TOOL_UNAVAILABLE",
+                message=message or "工具服务异常",
+                latency_ms=latency,
+                retryable=True,
+                arguments=arguments,
+            )
+        return ToolResult(
+            tool=tool,
+            ok=False,
+            code=code,
+            message=message or "工具返回业务性拒绝",
+            latency_ms=latency,
+            retryable=False,
+            arguments=arguments,
+        )
+
+    def _is_open(self, tool: str) -> bool:
+        open_until = self._open_until.get(tool, 0.0)
+        if open_until <= time.time():
+            return False
+        return True
+
+    def _record(self, tool: str, result: ToolResult) -> None:
+        if result.ok:
+            self._failures.pop(tool, None)
+            self._open_until.pop(tool, None)
+            return
+        if not result.retryable:
+            return
+        failures = self._failures.get(tool, 0) + 1
+        self._failures[tool] = failures
+        if failures >= self._failure_threshold:
+            self._open_until[tool] = time.time() + self._open_seconds
+            self._failures[tool] = 0
+
+
+async def _sleep_before_retry(attempt: int) -> None:
+    if attempt <= 0:
+        return
+    import asyncio
+
+    await asyncio.sleep(0.05 * attempt)

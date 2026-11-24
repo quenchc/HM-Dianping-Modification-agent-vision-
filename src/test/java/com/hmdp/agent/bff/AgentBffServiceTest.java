@@ -129,12 +129,34 @@ class AgentBffServiceTest {
         assertEquals("delta", first.get(0).getEvent());
     }
 
+    @Test
+    void healthProbeReportsUnavailableWhenPythonDown() throws Exception {
+        int freePort;
+        try (java.net.ServerSocket socket = new java.net.ServerSocket(0)) {
+            freePort = socket.getLocalPort();
+        }
+        assertTrue(!service("secret", freePort).isHealthy());
+    }
+
+    @Test
+    void healthProbeSucceedsAgainstMockServer() throws Exception {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/health", exchange -> {
+            byte[] body = "{\"status\":\"ok\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, body.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(body);
+            }
+        });
+        server.start();
+        assertTrue(service("secret", port()).isHealthy());
+    }
+
     private AgentBffService service(String token, int port) {
         AgentBffService service = new AgentBffService();
         ReflectionTestUtils.setField(service, "baseUrl", "http://127.0.0.1:" + port);
         ReflectionTestUtils.setField(service, "internalToken", token);
         ReflectionTestUtils.setField(service, "connectTimeoutMs", 500);
-        ReflectionTestUtils.setField(service, "readTimeoutMs", 1000);
         ReflectionTestUtils.setField(service, "chatPath", "/v1/chat/stream");
         ReflectionTestUtils.setField(service, "chatTimeoutSeconds", 10L);
         ReflectionTestUtils.setField(service, "objectMapper", new ObjectMapper());

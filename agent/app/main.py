@@ -1,24 +1,48 @@
-"""FastAPI 入口。
-
-M0 只提供 /health 与 traceId 基线；对话、RAG、工具在 M4–M6 接入。
-"""
+"""FastAPI 入口：对话、内部健康检查、traceId 与异常映射。"""
 
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
+import httpx
 import structlog
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
-from .config import get_settings
+from .api import chat_router, hmac_error_response, internal_router
+from .clients.java_client import JavaToolClient
+from .clients.llm import create_llm_provider
+from .config import Settings, get_settings
 from .observability.logging import TraceIdMiddleware, configure_logging
+from .security.hmac import HmacError, HmacVerifier
+from .services.chat_service import ChatService
 
 logger = structlog.get_logger(__name__)
 
 
-def create_app() -> FastAPI:
-    settings = get_settings()
+def create_app(settings: Settings | None = None, chat_service: ChatService | None = None) -> FastAPI:
+    settings = settings or get_settings()
     configure_logging(settings.log_level)
+
+    service = chat_service
+    owns_service = service is None
+    if service is None:
+        provider = create_llm_provider(settings)
+        client = JavaToolClient(
+            base_url=settings.java_base_url,
+            connect_timeout_ms=settings.java_connect_timeout_ms,
+            read_timeout_ms=settings.java_read_timeout_ms,
+            max_retries=settings.java_max_retries,
+        )
+        service = ChatService(settings, provider, client)
+
+    verifier = HmacVerifier(
+        settings.agent_internal_token,
+        max_skew_seconds=settings.internal_max_skew_seconds,
+        nonce_ttl_seconds=settings.nonce_cache_ttl_seconds,
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -28,8 +52,13 @@ def create_app() -> FastAPI:
             env=settings.env,
             llm_mode=settings.llm_mode,
             checkpoint=settings.checkpoint_backend,
+            internal_auth="on" if settings.agent_internal_token else "missing",
         )
+        if not settings.agent_internal_token:
+            logger.warning("agent_internal_token_missing", detail="Java → Python 调用会被 503 拒绝")
         yield
+        if owns_service and service is not None:
+            await service.aclose()
 
     app = FastAPI(
         title="城觅 Agent",
@@ -38,16 +67,56 @@ def create_app() -> FastAPI:
         redoc_url=None,
         lifespan=lifespan,
     )
+    app.state.settings = settings
+    app.state.chat_service = service
+    app.state.hmac_verifier = verifier
+
     app.add_middleware(TraceIdMiddleware)
+    app.include_router(chat_router)
+    app.include_router(internal_router)
+
+    @app.exception_handler(HmacError)
+    async def _hmac_error(_: Request, exc: HmacError):
+        return hmac_error_response(exc)
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(_: Request, exc: RequestValidationError):
+        errors = exc.errors()
+        first = errors[0] if errors else {}
+        message = first.get("msg", "参数不合法")
+        field = ".".join(str(part) for part in first.get("loc", []))
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID_ARGUMENT", "message": f"{field}: {message}" if field else message},
+        )
+
+    @app.exception_handler(ValidationError)
+    async def _pydantic_error(_: Request, exc: ValidationError):
+        errors = exc.errors()
+        first = errors[0] if errors else {}
+        message = first.get("msg", "参数不合法")
+        field = ".".join(str(part) for part in first.get("loc", []))
+        return JSONResponse(
+            status_code=400,
+            content={"code": "INVALID_ARGUMENT", "message": f"{field}: {message}" if field else message},
+        )
 
     @app.get("/health")
-    def health() -> dict:
+    async def health() -> dict:
+        java_status = "unknown"
+        try:
+            async with httpx.AsyncClient(timeout=0.5, trust_env=False) as client:
+                response = await client.get(f"{settings.java_base_url}/actuator/health")
+                java_status = "up" if response.status_code == 200 else f"http_{response.status_code}"
+        except httpx.HTTPError:
+            java_status = "down"
         return {
-            "status": "ok",
+            "status": "ok" if java_status == "up" else "degraded",
             "service": settings.app_name,
             "env": settings.env,
             "llmMode": settings.llm_mode,
             "checkpoint": settings.checkpoint_backend,
+            "dependencies": {"java": java_status},
         }
 
     return app

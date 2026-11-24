@@ -638,7 +638,7 @@ CREATE TABLE tb_agent_session (
 
 CREATE TABLE tb_agent_message (
   id         BIGINT AUTO_INCREMENT PRIMARY KEY,
-  message_id VARCHAR(32) NOT NULL,
+  message_id VARCHAR(40) NOT NULL,
   session_id VARCHAR(32) NOT NULL,
   user_id    BIGINT      NOT NULL,
   role       VARCHAR(16) NOT NULL COMMENT 'user/assistant/system',
@@ -858,7 +858,7 @@ payload   = METHOD \n PATH \n timestamp \n nonce \n sha256Hex(body)
 signature = hex(HMAC-SHA256(AGENT_INTERNAL_TOKEN, payload))
 ```
 
-Python 侧（M4-02）必须校验时间窗（建议 ±300 秒）并缓存 nonce 防重放。Python 只监听本机回环地址。两层保护的原因是：内网不等于可信，端口写错、容器网络配置错误都可能把服务暴露出去。
+Python 侧（M4-02）必须校验时间窗（建议 ±300 秒）并缓存 nonce 防重放；M4 已实现 `app/security/hmac.py`，时间窗 300 秒、nonce 缓存 10 分钟、密钥缺失时对 `/v1/chat/*` 返回 503。Python 只监听本机回环地址。两层保护的原因是：内网不等于可信，端口写错、容器网络配置错误都可能把服务暴露出去。
 
 ### 4.3 请求生命周期
 
@@ -870,6 +870,8 @@ Python 侧（M4-02）必须校验时间窗（建议 ±300 秒）并缓存 nonce 
 6. 客户端断开时，BFF 取消上游请求；Python 收到 `CancelledError` 后保存已产生的部分状态，避免脏写。
 
 BFF 不解析模型内容，只做透传和审计。这条边界很重要：一旦 BFF 开始改模型输出，排查问题就变成两层逻辑互相甩锅。SSE 连接用独立的有界线程池（core 16、max 64、queue 200），不要让长连接占满 Tomcat 工作线程；单连接最长 5 分钟，超过强制关闭并发送 `error`。
+
+**M4 实现补充**：`meta` 事件由 Java BFF 生成（带 `traceId/sessionId/messageId`）并立即下发，Python 的 `meta` 被忽略，避免前端收到两条；BFF 先调用 Python `/health` 探活（500ms），失败直接 HTTP 503，不建立 SSE。BFF 在 `done/error` 或客户端断开时撤销委托令牌。
 
 ### 4.4 LangGraph 状态机
 
@@ -946,7 +948,7 @@ flowchart TD
 | 单次 token | 16k | 压缩上下文，丢弃低分文档 |
 | 单用户每日 token | 200k | 返回配额提示 |
 
-防死循环的关键不是“让模型自己停”，而是外部硬预算。LangGraph 的条件边只决定“下一步走哪”，预算节点决定“还能不能走”。
+**M4 实现口径**：`step_count` 只统计“规划 + 执行”两段（每次工具循环 +2），输入/上下文/路由/生成不计步，因此 8 步上限允许 3 次工具循环；`grade` 在结果为空时最多重试 2 次，受工具调用 6 次与墙钟 20 秒双重约束。模型反复规划时先命中 `step_count` 或 `tool_call_count`，由 `compose` 用已有结果生成部分回答，不靠模型自己停。
 
 #### 4.4.4 中断与恢复
 
@@ -1271,6 +1273,9 @@ data: {"messageId":"m-01","usage":{"input":2810,"output":436},"finishReason":"st
 | POST | `/internal/rag/sync` | 内网 token | 增量索引/删除 |
 | POST | `/internal/rag/rebuild` | 内网 token | 全量重建 |
 | GET | `/internal/health` | 无 | Qdrant、Redis、模型连通性 |
+| GET | `/health` | 无 | BFF 探活用；返回 Java/Qdrant 依赖状态与 LLM 模式 |
+
+M4 实现：`/v1/chat/stream` 已可用；`/v1/chat/resume` 与 `/internal/rag/*` 返回 501，留到 M6/M5。`/health` 与 `/internal/health` 只监听回环地址，供 Java BFF 和运维脚本调用。
 
 Java 内部工具接口：
 
@@ -1410,6 +1415,11 @@ X-Internal-Code: OK
 | `VOUCHER_IS_SECKILL` | 200 | 秒杀券不能走普通领取（M3 补充） | 否 |
 | `BUSINESS_REJECTED` | 200 | 其他业务性拒绝（M3 补充） | 否 |
 | `INTERNAL_ERROR` | 500 | 内部接口未分类异常（M3 补充） | 视情况 |
+| `AGENT_INTERNAL_ERROR` | 200（SSE error 事件） | Python 图执行异常（M4 补充） | 是 |
+| `AGENT_TIMEOUT` | 200（SSE error 事件） | 图执行超过墙钟预算（M4 补充） | 是 |
+| `TOOL_CIRCUIT_OPEN` | —（工具结果） | 单工具熔断中（M4 补充） | 是 |
+| `NOT_IMPLEMENTED` | 501 | 功能在后续阶段接入（M4 补充） | 否 |
+| `INTERNAL_AUTH_NOT_CONFIGURED` | 503 | Python 未配置内网 HMAC 密钥（M4 补充） | 否 |
 
 ---
 

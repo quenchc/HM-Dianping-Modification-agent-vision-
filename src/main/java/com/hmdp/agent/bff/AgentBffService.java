@@ -49,9 +49,6 @@ public class AgentBffService {
     @Value("${agent.connect-timeout-ms:300}")
     private int connectTimeoutMs;
 
-    @Value("${agent.read-timeout-ms:1500}")
-    private int readTimeoutMs;
-
     @Value("${agent.chat-path:/v1/chat/stream}")
     private String chatPath;
 
@@ -71,11 +68,33 @@ public class AgentBffService {
         HttpClient httpClient = HttpClient.create()
                 .tcpConfiguration(tcp -> tcp.option(ChannelOption.CONNECT_TIMEOUT_MILLIS,
                         Integer.valueOf(connectTimeoutMs)))
-                .responseTimeout(Duration.ofMillis(Math.max(readTimeoutMs, 1000)));
+                // SSE 的 responseTimeout 不能沿用工具读超时（1.5s）：
+                // 模型首包超过 1.5s 会被 Netty 当成 ReadTimeout 直接断开。
+                .responseTimeout(Duration.ofSeconds(Math.max(10, chatTimeoutSeconds)));
         this.webClient = WebClient.builder()
                 .baseUrl(baseUrl)
                 .clientConnector(new ReactorClientHttpConnector(httpClient))
                 .build();
+    }
+
+    /** 建立 SSE 前的快速探活；失败直接 503，避免先发 meta 再报错。 */
+    public boolean isHealthy() {
+        java.net.HttpURLConnection connection = null;
+        try {
+            String url = baseUrl.replaceAll("/+$", "") + "/health";
+            connection = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            connection.setConnectTimeout(1500);
+            connection.setReadTimeout(1500);
+            connection.setRequestMethod("GET");
+            return connection.getResponseCode() == 200;
+        } catch (Exception e) {
+            log.warn("Python Agent 探活失败：{}", e.getClass().getSimpleName());
+            return false;
+        } finally {
+            if (connection != null) {
+                connection.disconnect();
+            }
+        }
     }
 
     public Flux<AgentStreamEvent> streamChat(Long userId, String sessionId,

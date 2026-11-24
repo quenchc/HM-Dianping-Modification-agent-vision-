@@ -183,22 +183,22 @@ flowchart LR
 
 | 编号 | 任务 | 关键动作与涉及文件 | 产出 | 验收标准 | 依赖 |
 | --- | --- | --- | --- | --- | --- |
-| ☐ M4-01 | Python 工程骨架 | 建 `agent/app` 目录结构；FastAPI 入口、路由、异常处理、`/health`；配置 `pyproject.toml` 与启动命令 | 可启动的 Agent 服务 | `uvicorn` 启动成功；`/health` 返回依赖状态；目录结构与设计文档 4.1 一致 | M0-06 |
-| ☐ M4-02 | 配置与密钥 | 用 `pydantic-settings` 管理 DeepSeek、DashScope、Java 地址、内网令牌、Qdrant、配额；启动时校验必填项；日志不打印密钥 | 配置模块 | 缺 Key 时启动给出明确提示；日志中检索不到明文密钥 | M4-01 |
-| ☐ M4-03 | 日志与 trace | structlog JSON 输出；中间件读取 `X-Trace-Id` 并写入上下文；工具调用、模型调用、节点执行都带 traceId | 日志与中间件 | 一次请求的节点、工具、模型日志可用同一 traceId 串联 | M4-01 |
-| ☐ M4-04 | Java 工具客户端 | `httpx.AsyncClient` 封装内部 API：连接 300ms、读 1.5s；只读请求重试 1 次；写请求不重试；按工具熔断；统一错误映射 | Java 客户端 | 超时、403、5xx 三类错误能被正确分类；熔断后快速失败 | M3-04、M4-01 |
-| ☐ M4-05 | LLM 客户端 | 用 `langchain-openai` 接 DeepSeek：`base_url=https://api.deepseek.com`、`model=deepseek-chat`；超时、重试、token 统计、结构化输出辅助 | LLM 封装 | 普通对话与 JSON Schema 输出均可用；超时能触发重试与降级 | M4-02 |
-| ☐ M4-06 | Mock 模式 | 增加 `LLM_MODE=mock`：返回预设的意图、工具调用与回答；无 API Key 也能跑通全链路 | Mock 提供者 | 断网、无 Key 情况下可完成一次“推荐店铺”对话 | M4-05 |
-| ☐ M4-07 | 图状态定义 | 定义 `AgentState`：messages、summary、profile、intent、slots、plan、tool_results、citations、pending_action、step_count、tool_call_count、token_usage、errors；配置 reducer 与初始 checkpointer | 状态模型 | 状态可序列化；多轮消息正确累加；checkpointer 可保存与恢复 | M4-01 |
-| ☐ M4-08 | 意图路由 | 实现 `route_intent` 节点：结构化输出 intent 与 slots；增加关键词规则兜底；越界问题返回 `OUT_OF_SCOPE` | 路由节点与提示词 | 20 条标注问题意图准确率 ≥ 90%；JSON 解析失败能走规则兜底 | M4-05、M4-07 |
-| ☐ M4-09 | 规划与工具执行 | 实现 `plan` 与 `execute_tools`：严格 JSON Schema、工具白名单、并行执行、单工具超时、最多 6 次调用、结果标准化 | 规划节点、工具注册表 | 参数不合法时不调用工具；两个只读工具可并行；超过上限被拒绝 | M4-04、M4-08 |
-| ☐ M4-10 | 反思与预算 | 实现 `grade` 节点：判断结果是否充分，最多重试 2 次；增加步骤、token、墙钟硬预算；超限生成部分回答 | 反思节点与预算控制 | 构造“结果为空”场景会重试一次；构造“模型反复规划”场景会在 8 步内停止 | M4-09 |
-| ☐ M4-11 | 生成与输出防护 | 实现 `compose` 流式生成；输出长度、PII、明显违规内容检查；工具数据与回答分离，禁止把模型输出当 HTML | 生成节点、输出防护 | 流式输出可被逐段消费；超长回答被截断并给出提示；PII 被掩码 | M4-05、M4-10 |
-| ☐ M4-12 | 接入三个只读工具 | 实现 `search_shops`、`get_shop_detail`、`list_vouchers`：参数映射、结果裁剪 Top 5、4KB 上限、空结果处理 | 三个工具 | 20 条脚本问题工具成功率 ≥ 95%；单次结果不超过 4KB | M3-04、M4-09 |
-| ☐ M4-13 | BFF 对话接口 | 新增 `AgentBffController` 的 `/agent/chat`：JWT 校验、会话归属、用户限流、委托令牌、调用 Python、SSE 转发、事件映射；`/agent/chat/resume` 先留桩 | BFF 对话接口 | 前端能收到 `meta/delta/tool_start/tool_end/card/done`；Python 不可用返回 503 | M3-08、M4-12 |
-| ☐ M4-14 | 会话存储 | 执行 `tb_agent_session`、`tb_agent_message` DDL；实现会话创建、归属校验、历史消息、消息落库；配置 checkpointer（MemorySaver 或 Redis Stack） | 会话与消息 DAO | 用户只能访问自己的会话；刷新页面历史仍在；24 小时后过期策略生效 | M2-01、M4-13 |
-| ☐ M4-15 | 最小聊天页 | 前端新增聊天入口与页面：消息列表、输入框、fetch 流式解析、文本气泡、错误与重试；暂不做卡片与确认 | 可对话的页面 | 能完成“提问 → 回答”闭环；断网与超时有提示；移动端 320px 不溢出 | M4-13 |
-| ☐ M4-16 | 20 条回归 | 编写 20 条脚本问题，覆盖推荐、详情、券、越界、模糊意图；记录工具轨迹、耗时、token | 回归脚本与报告 | 工具成功率 ≥ 95%；首字 P95 < 2s；越界问题不调用写工具 | M4-12、M4-15 |
+| ☑ M4-01 | Python 工程骨架 | 建 `agent/app` 目录结构；FastAPI 入口、路由、异常处理、`/health`；配置 `pyproject.toml` 与启动命令 | 可启动的 Agent 服务 | `uvicorn` 启动成功；`/health` 返回依赖状态；目录结构与设计文档 4.1 一致 | M0-06 |
+| ☑ M4-02 | 配置与密钥 | 用 `pydantic-settings` 管理 DeepSeek、DashScope、Java 地址、内网令牌、Qdrant、配额；启动时校验必填项；日志不打印密钥 | 配置模块 | 缺 Key 时启动给出明确提示；日志中检索不到明文密钥 | M4-01 |
+| ☑ M4-03 | 日志与 trace | structlog JSON 输出；中间件读取 `X-Trace-Id` 并写入上下文；工具调用、模型调用、节点执行都带 traceId | 日志与中间件 | 一次请求的节点、工具、模型日志可用同一 traceId 串联 | M4-01 |
+| ☑ M4-04 | Java 工具客户端 | `httpx.AsyncClient` 封装内部 API：连接 300ms、读 1.5s；只读请求重试 1 次；写请求不重试；按工具熔断；统一错误映射 | Java 客户端 | 超时、403、5xx 三类错误能被正确分类；熔断后快速失败 | M3-04、M4-01 |
+| ☑ M4-05 | LLM 客户端 | 用 `langchain-openai` 接 DeepSeek：`base_url=https://api.deepseek.com`、`model=deepseek-chat`；超时、重试、token 统计、结构化输出辅助 | LLM 封装 | 普通对话与 JSON Schema 输出均可用；超时能触发重试与降级 | M4-02 |
+| ☑ M4-06 | Mock 模式 | 增加 `LLM_MODE=mock`：返回预设的意图、工具调用与回答；无 API Key 也能跑通全链路 | Mock 提供者 | 断网、无 Key 情况下可完成一次“推荐店铺”对话 | M4-05 |
+| ☑ M4-07 | 图状态定义 | 定义 `AgentState`：messages、summary、profile、intent、slots、plan、tool_results、citations、pending_action、step_count、tool_call_count、token_usage、errors；配置 reducer 与初始 checkpointer | 状态模型 | 状态可序列化；多轮消息正确累加；checkpointer 可保存与恢复 | M4-01 |
+| ☑ M4-08 | 意图路由 | 实现 `route_intent` 节点：结构化输出 intent 与 slots；增加关键词规则兜底；越界问题返回 `OUT_OF_SCOPE` | 路由节点与提示词 | 20 条标注问题意图准确率 ≥ 90%；JSON 解析失败能走规则兜底 | M4-05、M4-07 |
+| ☑ M4-09 | 规划与工具执行 | 实现 `plan` 与 `execute_tools`：严格 JSON Schema、工具白名单、并行执行、单工具超时、最多 6 次调用、结果标准化 | 规划节点、工具注册表 | 参数不合法时不调用工具；两个只读工具可并行；超过上限被拒绝 | M4-04、M4-08 |
+| ☑ M4-10 | 反思与预算 | 实现 `grade` 节点：判断结果是否充分，最多重试 2 次；增加步骤、token、墙钟硬预算；超限生成部分回答 | 反思节点与预算控制 | 构造“结果为空”场景会重试一次；构造“模型反复规划”场景会在 8 步内停止 | M4-09 |
+| ☑ M4-11 | 生成与输出防护 | 实现 `compose` 流式生成；输出长度、PII、明显违规内容检查；工具数据与回答分离，禁止把模型输出当 HTML | 生成节点、输出防护 | 流式输出可被逐段消费；超长回答被截断并给出提示；PII 被掩码 | M4-05、M4-10 |
+| ☑ M4-12 | 接入三个只读工具 | 实现 `search_shops`、`get_shop_detail`、`list_vouchers`：参数映射、结果裁剪 Top 5、4KB 上限、空结果处理 | 三个工具 | 20 条脚本问题工具成功率 ≥ 95%；单次结果不超过 4KB | M3-04、M4-09 |
+| ☑ M4-13 | BFF 对话接口 | 新增 `AgentBffController` 的 `/agent/chat`：JWT 校验、会话归属、用户限流、委托令牌、调用 Python、SSE 转发、事件映射；`/agent/chat/resume` 先留桩 | BFF 对话接口 | 前端能收到 `meta/delta/tool_start/tool_end/card/done`；Python 不可用返回 503 | M3-08、M4-12 |
+| ☑ M4-14 | 会话存储 | 执行 `tb_agent_session`、`tb_agent_message` DDL；实现会话创建、归属校验、历史消息、消息落库；配置 checkpointer（MemorySaver 或 Redis Stack） | 会话与消息 DAO | 用户只能访问自己的会话；刷新页面历史仍在；24 小时后过期策略生效 | M2-01、M4-13 |
+| ☑ M4-15 | 最小聊天页 | 前端新增聊天入口与页面：消息列表、输入框、fetch 流式解析、文本气泡、错误与重试；暂不做卡片与确认 | 可对话的页面 | 能完成“提问 → 回答”闭环；断网与超时有提示；移动端 320px 不溢出 | M4-13 |
+| ☑ M4-16 | 20 条回归 | 编写 20 条脚本问题，覆盖推荐、详情、券、越界、模糊意图；记录工具轨迹、耗时、token | 回归脚本与报告 | 工具成功率 ≥ 95%；首字 P95 < 2s；越界问题不调用写工具 | M4-12、M4-15 |
 
 **Gate G4**
 
@@ -207,6 +207,8 @@ flowchart LR
 - 每条回答都能追溯到工具结果；没有工具结果时明确说“没查到”，不编造。
 - 用户只能访问自己的会话；未登录或越权请求被 BFF 拦截。
 - 图执行受预算约束，构造的失控场景能在限制内停止。
+
+> **执行记录（2026-11-24）**：M4 **G4 通过，允许开 M5**。沙箱 Python 42 项、Java 108 项通过；真机 Mock `PASS=17/17`（`docs/evidence/m4-verify-mock-20261123-171950.log`）、真实 DeepSeek `PASS=17/17`（`docs/evidence/m4-verify-real-20261124-160515.log`）；20 条回归 **20/20 通过，工具成功率 1.0，首字 P95=492ms**（`docs/evidence/m4-regression-20261124-164721.json`）。期间修复：BFF SSE `responseTimeout` 误用 1.5s 工具读超时；真实回归首轮因重试重复调用 LLM 触发 20s 墙钟；首字 P95 6.4s → 通过规则快路径 + 工具结果 grounding 开场降到 492ms。首字口径 = 首个 delta 内容片段（含确定性开场）。详见 `docs/M4-execution-report.md`。
 
 ---
 
