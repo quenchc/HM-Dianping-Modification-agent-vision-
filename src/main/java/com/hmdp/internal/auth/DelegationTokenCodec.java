@@ -23,8 +23,11 @@ public final class DelegationTokenCodec {
     public static final String SCOPE_READ = "tools:read";
     public static final String SCOPE_WRITE = "tools:write";
     public static final String SCOPE_PROFILE = "tools:profile";
+    /** 服务级 scope：索引任务回写 tb_rag_document，不授予普通用户会话令牌。 */
+    public static final String SCOPE_RAG = "rag:sync";
     public static final Set<String> ALLOWED_SCOPES = java.util.Collections.unmodifiableSet(
-            new LinkedHashSet<>(java.util.Arrays.asList(SCOPE_READ, SCOPE_WRITE, SCOPE_PROFILE)));
+            new LinkedHashSet<>(java.util.Arrays.asList(
+                    SCOPE_READ, SCOPE_WRITE, SCOPE_PROFILE, SCOPE_RAG)));
 
     private static final String CLAIM_SCOPE = "scope";
     private static final String CLAIM_SID = "sid";

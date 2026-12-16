@@ -129,9 +129,9 @@ class CountingProvider(MockProvider):
         self.plan_calls += 1
         return await super().plan(message, intent, tools, usage, retry=retry)
 
-    async def compose_stream(self, question, profile, tool_results, prefix=""):
+    async def compose_stream(self, question, profile, tool_results, prefix="", knowledge=""):
         self.compose_calls += 1
-        async for chunk in super().compose_stream(question, profile, tool_results, prefix):
+        async for chunk in super().compose_stream(question, profile, tool_results, prefix, knowledge):
             yield chunk
 
 

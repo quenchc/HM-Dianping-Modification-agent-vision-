@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableConfig
@@ -18,26 +18,36 @@ from ..tools.registry import ToolRegistry
 from .guards import detect_injection, guard_output, mask_pii
 from .prompts import (
     CHITCHAT_REPLY,
-    KNOWLEDGE_PENDING_REPLY,
+    KNOWLEDGE_EMPTY_REPLY,
     ORDER_PENDING_REPLY,
     OUT_OF_SCOPE_REPLY,
 )
 from .state import AgentState
+
+if TYPE_CHECKING:
+    from ..rag.service import RagService
 
 _DISPLAY_NAMES = {
     "search_shops": "正在搜索附近店铺",
     "get_shop_detail": "正在查询店铺详情",
     "list_vouchers": "正在查询优惠券",
 }
-_DIRECT_INTENTS = {Intent.OUT_OF_SCOPE, Intent.CHITCHAT, Intent.KNOWLEDGE, Intent.ORDER}
+_DIRECT_INTENTS = {Intent.OUT_OF_SCOPE, Intent.CHITCHAT, Intent.ORDER}
 _SENTENCE = re.compile(r"(?<=[。！？])")
 
 
 class AgentNodes:
-    def __init__(self, llm: LLMProvider, registry: ToolRegistry, settings: Settings) -> None:
+    def __init__(
+        self,
+        llm: LLMProvider,
+        registry: ToolRegistry,
+        settings: Settings,
+        rag: RagService | None = None,
+    ) -> None:
         self._llm = llm
         self._registry = registry
         self._settings = settings
+        self._rag = rag
 
     async def guard_input(self, state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         text = _last_user_text(state)
@@ -112,8 +122,6 @@ class AgentNodes:
         intent = _intent(state).intent
         if intent == Intent.CHITCHAT:
             text = CHITCHAT_REPLY
-        elif intent == Intent.KNOWLEDGE:
-            text = KNOWLEDGE_PENDING_REPLY
         elif intent == Intent.ORDER:
             text = ORDER_PENDING_REPLY
         else:
@@ -121,6 +129,34 @@ class AgentNodes:
         await _stream_text(config, text)
         return {
             "messages": [AIMessage(content=text)],
+        }
+
+    async def retrieve_knowledge(self, state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+        """KNOWLEDGE 意图：检索 → 重排 → 引用；检索失败降级为空结果而不是报错。"""
+        text = _last_user_text(state)
+        slots = state.get("slots") or {}
+        errors = list(state.get("errors") or [])
+        docs: list[dict[str, Any]] = []
+        context = ""
+        sources: list[dict[str, Any]] = []
+        if self._rag is None or not self._settings.rag_enabled:
+            errors.append("retrieve_knowledge: rag disabled")
+        else:
+            try:
+                docs, context, sources = await asyncio.wait_for(
+                    self._rag.retrieve_for_chat(text, slots),
+                    timeout=2.5,
+                )
+            except Exception as exc:  # noqa: BLE001 - 检索失败不能影响回答链路
+                errors.append(f"retrieve_knowledge fallback: {exc.__class__.__name__}")
+        if sources:
+            await _emit(config, "sources", {"items": sources})
+        return {
+            "retrieved_docs": docs,
+            "retrieved_context": context,
+            "citations": sources,
+            "step_count": _int(state, "step_count") + 1,
+            "errors": errors,
         }
 
     async def plan(self, state: AgentState, config: RunnableConfig) -> dict[str, Any]:
@@ -277,6 +313,8 @@ class AgentNodes:
         text = _last_user_text(state)
         profile = state.get("profile") or {}
         results = state.get("tool_results") or []
+        docs = state.get("retrieved_docs") or []
+        knowledge = state.get("retrieved_context") or ""
         usage = TokenUsage()
         errors = list(state.get("errors") or [])
         total_tokens = sum((state.get("token_usage") or {}).values())
@@ -285,9 +323,16 @@ class AgentNodes:
             and total_tokens < self._settings.graph_max_tokens
         )
 
-        # 先发一个由工具结果 grounding 的短开场，用户立刻看到内容；
+        if _intent(state).intent == Intent.KNOWLEDGE and not docs:
+            await _stream_text(config, KNOWLEDGE_EMPTY_REPLY)
+            return {
+                "messages": [AIMessage(content=KNOWLEDGE_EMPTY_REPLY)],
+                "errors": errors,
+            }
+
+        # 先发一个由工具结果/检索结果 grounding 的短开场，用户立刻看到内容；
         # LLM 只补充细节，避免首字被模型首 token 延迟拖到 2-6 秒。
-        prefix = _grounded_prefix(results)
+        prefix = _knowledge_prefix(docs) or _grounded_prefix(results)
         answer = ""
         if prefix:
             answer = prefix
@@ -297,7 +342,9 @@ class AgentNodes:
         truncated = False
         if usage_ok:
             try:
-                async for chunk in self._llm.compose_stream(text, profile, results, prefix):
+                async for chunk in self._llm.compose_stream(
+                    text, profile, results, prefix, knowledge
+                ):
                     safe_chunk = mask_pii(chunk)
                     if len(answer) + len(safe_chunk) > self._settings.output_max_chars:
                         remaining = self._settings.output_max_chars - len(answer)
@@ -313,7 +360,7 @@ class AgentNodes:
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"compose fallback: {exc.__class__.__name__}")
         if not generated:
-            generated = _fallback_answer(results, profile, prefix=prefix)
+            generated = _fallback_answer(results, profile, prefix=prefix, docs=docs)
             await _stream_text(config, generated)
             answer += generated
         answer, _ = guard_output(answer, self._settings.output_max_chars)
@@ -333,6 +380,8 @@ def route_after_guard(state: AgentState) -> str:
 
 def route_after_intent(state: AgentState) -> str:
     intent = _intent(state).intent
+    if intent == Intent.KNOWLEDGE:
+        return "retrieve_knowledge"
     return "answer_direct" if intent in _DIRECT_INTENTS else "plan_tools"
 
 
@@ -447,11 +496,25 @@ def _grounded_prefix(results: list[dict[str, Any]]) -> str:
     return "这次没查到明确结果。"
 
 
+def _knowledge_prefix(docs: list[dict[str, Any]]) -> str:
+    if not docs:
+        return ""
+    return "我从评价和探店内容里找到这些信息。"
+
+
 def _fallback_answer(
     results: list[dict[str, Any]],
     profile: dict[str, Any],
     prefix: str = "",
+    docs: list[dict[str, Any]] | None = None,
 ) -> str:
+    if docs:
+        payload = docs[0].get("payload") or {}
+        text = " ".join(str(payload.get("text") or "").split())
+        excerpt = text[:160] + ("…" if len(text) > 160 else "")
+        title = payload.get("title") or "相关资料"
+        lead = "其中提到：" if prefix else f"根据{title}："
+        return f"{lead}{excerpt} [1]。"
     for result in results:
         if not result.get("ok"):
             continue

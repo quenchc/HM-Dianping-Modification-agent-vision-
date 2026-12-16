@@ -299,6 +299,8 @@ if ($Rebuild -or -not (Test-Path $MainClass)) {
         "-source", "1.8",
         "-target", "1.8",
         "-encoding", "UTF-8",
+        # 保留方法参数名，Spring MVC 的 @RequestParam 未显式写 name 时才能正确绑定
+        "-parameters",
         "-nowarn",
         "-d", (Join-Path $Proj "target\classes"),
         "@$srcList"

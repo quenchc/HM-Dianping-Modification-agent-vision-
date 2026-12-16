@@ -5,6 +5,7 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.hmdp.dto.Result;
 import com.hmdp.dto.UserDTO;
 import com.hmdp.entity.Blog;
+import com.hmdp.internal.rag.ContentChangePublisher;
 import com.hmdp.service.IBlogService;
 import com.hmdp.service.IUserService;
 import com.hmdp.utils.SystemConstants;
@@ -30,6 +31,8 @@ public class BlogController {
     private IBlogService blogService;
     @Resource
     private IUserService userService;
+    @Resource
+    private ContentChangePublisher contentChangePublisher;
 
     @PostMapping
     public Result saveBlog(@RequestBody Blog blog) {
@@ -38,6 +41,8 @@ public class BlogController {
         blog.setUserId(user.getId());
         // 保存探店博文
         blogService.save(blog);
+        // M5-11：异步触发 RAG 增量索引
+        contentChangePublisher.blogChanged(blog.getId());
         // 返回id
         return Result.ok(blog.getId());
     }

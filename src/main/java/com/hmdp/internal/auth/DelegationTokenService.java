@@ -31,6 +31,7 @@ public class DelegationTokenService {
     public static final String SCOPE_READ = DelegationTokenCodec.SCOPE_READ;
     public static final String SCOPE_WRITE = DelegationTokenCodec.SCOPE_WRITE;
     public static final String SCOPE_PROFILE = DelegationTokenCodec.SCOPE_PROFILE;
+    public static final String SCOPE_RAG = DelegationTokenCodec.SCOPE_RAG;
     public static final Set<String> ALLOWED_SCOPES = DelegationTokenCodec.ALLOWED_SCOPES;
 
     private static final String CLAIM_SCOPE = "scope";

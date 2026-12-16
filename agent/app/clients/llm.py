@@ -63,6 +63,7 @@ class LLMProvider(Protocol):
         profile: dict[str, Any],
         tool_results: list[dict[str, Any]],
         prefix: str = "",
+        knowledge: str = "",
     ) -> AsyncIterator[str]: ...
 
 
@@ -185,8 +186,9 @@ class MockProvider:
         profile: dict[str, Any],
         tool_results: list[dict[str, Any]],
         prefix: str = "",
+        knowledge: str = "",
     ) -> AsyncIterator[str]:
-        answer = _mock_answer(question, profile, tool_results, prefix)
+        answer = _mock_answer(question, profile, tool_results, prefix, knowledge)
         for sentence in re.split(r"(?<=[。！？])", answer):
             if sentence:
                 yield sentence
@@ -236,10 +238,12 @@ class DeepSeekProvider:
         profile: dict[str, Any],
         tool_results: list[dict[str, Any]],
         prefix: str = "",
+        knowledge: str = "",
     ) -> AsyncIterator[str]:
         context = {
             "profile": profile,
             "tool_results": tool_results,
+            "knowledge": knowledge,
         }
         messages = [
             ("system", COMPOSE_SYSTEM),
@@ -249,6 +253,7 @@ class DeepSeekProvider:
                 f"上下文：{json.dumps(context, ensure_ascii=False)}\n"
                 f"已经发给用户的开场白：{prefix or '无'}\n"
                 "如果开场白不为空，不要重复它，直接补充推荐理由或细节；"
+                "使用 knowledge 时请保留 [n] 引用编号。"
                 "否则请基于上下文回答。",
             ),
         ]
@@ -313,7 +318,13 @@ def _mock_answer(
     profile: dict[str, Any],
     tool_results: list[dict[str, Any]],
     prefix: str = "",
+    knowledge: str = "",
 ) -> str:
+    if knowledge:
+        excerpt = " ".join(knowledge.split())
+        excerpt = excerpt.replace("检索到的资料（引用时使用方括号编号）：", "")[:120]
+        lead = "根据检索到的资料：" if not prefix else ""
+        return f"{lead}{excerpt} [1]。想看另一家或换个口味，可以告诉我店名。"
     for result in tool_results:
         if not result.get("ok"):
             continue

@@ -18,13 +18,13 @@ import javax.validation.ConstraintViolationException;
 import java.util.stream.Collectors;
 
 /**
- * 内部工具 API 异常映射（M3-03）。
+ * 内部工具 API 异常映射（M3-03 / M5-02）。
  *
- * 只作用于 InternalAgentController，避免影响现有前端接口的 Result 契约。
+ * 作用于所有内部工具控制器，避免 `INVALID_ARGUMENT` 落到全局异常处理变成 500。
  */
 @Slf4j
 @Order(Ordered.HIGHEST_PRECEDENCE)
-@RestControllerAdvice(assignableTypes = InternalAgentController.class)
+@RestControllerAdvice(assignableTypes = {InternalAgentController.class, InternalRagController.class})
 public class InternalApiExceptionAdvice {
 
     @ExceptionHandler(InternalApiException.class)

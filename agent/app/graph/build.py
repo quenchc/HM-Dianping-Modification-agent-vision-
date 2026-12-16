@@ -15,6 +15,7 @@ def build_graph(nodes: AgentNodes):
     builder.add_node("load_context", nodes.load_context)
     builder.add_node("route_intent", nodes.route_intent)
     builder.add_node("answer_direct", nodes.answer_direct)
+    builder.add_node("retrieve_knowledge", nodes.retrieve_knowledge)
     builder.add_node("plan_tools", nodes.plan)
     builder.add_node("execute_tools", nodes.execute_tools)
     builder.add_node("grade", nodes.grade)
@@ -30,8 +31,13 @@ def build_graph(nodes: AgentNodes):
     builder.add_conditional_edges(
         "route_intent",
         route_after_intent,
-        {"answer_direct": "answer_direct", "plan_tools": "plan_tools"},
+        {
+            "answer_direct": "answer_direct",
+            "retrieve_knowledge": "retrieve_knowledge",
+            "plan_tools": "plan_tools",
+        },
     )
+    builder.add_edge("retrieve_knowledge", "compose")
     builder.add_edge("plan_tools", "execute_tools")
     builder.add_edge("execute_tools", "grade")
     builder.add_conditional_edges(

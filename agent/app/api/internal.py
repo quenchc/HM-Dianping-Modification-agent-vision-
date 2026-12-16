@@ -1,12 +1,36 @@
-"""内部接口：依赖健康检查与 RAG 同步桩（M4-01；RAG 在 M5 实现）。"""
+"""内部接口：依赖健康检查与 RAG 同步/重建（M5-11 / M5-12）。
+
+POST 接口沿用 Java → Python 的 HMAC 签名；body 里带 Java 签发的服务令牌，
+Python 用它回调 Java 的 M5-02 取数接口与状态回写接口。
+GET /internal/rag/stats 只读、不含敏感信息，供验收脚本与排障使用。
+"""
 
 from __future__ import annotations
 
+import json
+
 import httpx
+import structlog
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from ..security.hmac import HmacError
+
+logger = structlog.get_logger(__name__)
 router = APIRouter(prefix="/internal", tags=["internal"])
+
+
+async def _verify(request: Request) -> dict:
+    body = await request.body()
+    headers = {key.lower(): value for key, value in request.headers.items()}
+    request.app.state.hmac_verifier.verify(request.method, request.url.path, body, headers)
+    try:
+        payload = json.loads(body or b"{}")
+    except json.JSONDecodeError as exc:
+        raise HmacError("INVALID_ARGUMENT", "请求体不是合法 JSON", 400) from exc
+    if not isinstance(payload, dict):
+        raise HmacError("INVALID_ARGUMENT", "请求体必须是 JSON 对象", 400)
+    return payload
 
 
 @router.get("/health")
@@ -35,16 +59,81 @@ async def internal_health(request: Request) -> dict:
 
 
 @router.post("/rag/sync")
-async def rag_sync() -> JSONResponse:
-    return JSONResponse(
-        status_code=501,
-        content={"code": "NOT_IMPLEMENTED", "message": "RAG 增量索引在 M5 接入"},
-    )
+async def rag_sync(request: Request) -> JSONResponse:
+    try:
+        payload = await _verify(request)
+        rag = request.app.state.rag_service
+        if rag is None:
+            return JSONResponse(
+                status_code=503,
+                content={"code": "RAG_DISABLED", "message": "RAG 未启用"},
+            )
+        doc_type = str(payload.get("docType") or "")
+        source_id = int(payload.get("sourceId") or 0)
+        op = str(payload.get("op") or "UPSERT")
+        token = str(payload.get("delegationToken") or "")
+        trace_id = str(payload.get("traceId") or "")
+        if not token:
+            return JSONResponse(
+                status_code=400,
+                content={"code": "INVALID_ARGUMENT", "message": "缺少 delegationToken"},
+            )
+        result = await rag.sync(doc_type, source_id, op, token, trace_id=trace_id)
+        return JSONResponse(status_code=200, content={"status": "ok", **result})
+    except HmacError as exc:
+        return JSONResponse(
+            status_code=exc.http_status, content={"code": exc.code, "message": exc.message}
+        )
+    except Exception as exc:  # noqa: BLE001 - Java 消费者按 5xx 重试
+        logger.error("rag_sync_failed", error=exc.__class__.__name__, detail=str(exc)[:300])
+        return JSONResponse(
+            status_code=503,
+            content={"code": "RAG_SYNC_FAILED", "message": f"索引失败：{exc.__class__.__name__}"},
+        )
 
 
 @router.post("/rag/rebuild")
-async def rag_rebuild() -> JSONResponse:
-    return JSONResponse(
-        status_code=501,
-        content={"code": "NOT_IMPLEMENTED", "message": "RAG 全量重建在 M5 接入"},
-    )
+async def rag_rebuild(request: Request) -> JSONResponse:
+    try:
+        payload = await _verify(request)
+        rag = request.app.state.rag_service
+        if rag is None:
+            return JSONResponse(
+                status_code=503,
+                content={"code": "RAG_DISABLED", "message": "RAG 未启用"},
+            )
+        token = str(payload.get("delegationToken") or "")
+        if not token:
+            return JSONResponse(
+                status_code=400,
+                content={"code": "INVALID_ARGUMENT", "message": "缺少 delegationToken"},
+            )
+        result = await rag.rebuild(token, trace_id=str(payload.get("traceId") or ""))
+        return JSONResponse(status_code=200, content={"status": "ok", **result})
+    except HmacError as exc:
+        return JSONResponse(
+            status_code=exc.http_status, content={"code": exc.code, "message": exc.message}
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.error("rag_rebuild_failed", error=exc.__class__.__name__, detail=str(exc)[:300])
+        return JSONResponse(
+            status_code=503,
+            content={"code": "RAG_REBUILD_FAILED", "message": f"重建失败：{exc.__class__.__name__}"},
+        )
+
+
+@router.get("/rag/stats")
+async def rag_stats(request: Request) -> JSONResponse:
+    rag = request.app.state.rag_service
+    if rag is None:
+        return JSONResponse(
+            status_code=503, content={"code": "RAG_DISABLED", "message": "RAG 未启用"}
+        )
+    try:
+        data = await rag.stats()
+        return JSONResponse(status_code=200, content={"status": "ok", "data": data})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(
+            status_code=503,
+            content={"code": "RAG_STATS_FAILED", "message": str(exc)[:200]},
+        )

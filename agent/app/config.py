@@ -42,6 +42,37 @@ class Settings(BaseSettings):
     # 向量库（M5 使用）
     qdrant_url: str = "http://127.0.0.1:6333"
     qdrant_collection: str = "hmdp_knowledge_current"
+    # remote=真实 Qdrant；local=进程内模式（沙箱/单测），两者用同一套客户端接口
+    qdrant_mode: Literal["remote", "local"] = "remote"
+    qdrant_local_path: str = ".rag-qdrant"
+    qdrant_collection_base: str = "hmdp_knowledge_v3_1024"
+    qdrant_timeout_seconds: float = 3.0
+
+    # RAG 索引与检索
+    rag_enabled: bool = True
+    # auto：有 DASHSCOPE_API_KEY 走真实 embedding，否则降级为确定性哈希向量
+    embedding_mode: Literal["auto", "real", "mock"] = "auto"
+    embedding_dimensions: int = 1024
+    embedding_batch_size: int = 10
+    embedding_concurrency: int = 4
+    embedding_timeout_seconds: float = 10.0
+    embedding_max_retries: int = 4
+    embedding_cache_dir: str = ".rag-cache"
+    embedding_cache_redis_url: str = ""
+    embedding_cache_ttl_seconds: int = 30 * 24 * 3600
+    # auto：有 Key 走 gte-rerank，否则按 RRF 顺序截断
+    rerank_mode: Literal["auto", "real", "mock"] = "auto"
+    rerank_timeout_ms: int = 500
+    rag_dense_limit: int = 40
+    rag_sparse_limit: int = 40
+    rag_fusion_limit: int = 20
+    rag_top_k: int = 6
+    # 重排后的最低相关度；低于阈值按“没查到”处理，避免越界问题硬答
+    rag_min_relevance: float = 0.05
+    rag_chunk_max_chars: int = 1200
+    rag_context_doc_max_tokens: int = 800
+    rag_keyword_fallback_path: str = ".rag-cache/keyword-index.json"
+    rag_sync_max_docs: int = 200
 
     # 模型
     llm_mode: Literal["real", "mock"] = "real"

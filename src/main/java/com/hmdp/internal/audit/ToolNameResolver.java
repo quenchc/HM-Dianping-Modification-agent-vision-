@@ -31,6 +31,18 @@ public class ToolNameResolver {
         if (path.startsWith("/internal/agent/profile")) {
             return "PUT".equalsIgnoreCase(method) ? "update_preference" : "get_profile";
         }
+        if (path.startsWith("/internal/agent/rag/docs/status")) {
+            return "rag_status";
+        }
+        if (path.startsWith("/internal/agent/rag/docs/")) {
+            return "get_rag_doc";
+        }
+        if (path.startsWith("/internal/agent/rag/docs")) {
+            return "list_rag_docs";
+        }
+        if (path.startsWith("/internal/agent/rag/status")) {
+            return "rag_status_list";
+        }
         return "unknown";
     }
 }

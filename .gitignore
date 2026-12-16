@@ -50,3 +50,11 @@ __pycache__/
 .venv/
 .pytest_cache/
 .ruff_cache/
+
+### RAG 本地缓存（M5）###
+.rag-cache/
+.rag-qdrant/
+.rag-eval/
+agent/.rag-cache/
+agent/.rag-qdrant/
+agent/.rag-eval/

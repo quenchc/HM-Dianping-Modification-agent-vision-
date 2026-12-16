@@ -20,6 +20,8 @@ class AgentState(TypedDict, total=False):
     slots: dict[str, Any]
     plan: list[dict[str, Any]]
     tool_results: list[dict[str, Any]]
+    retrieved_docs: list[dict[str, Any]]
+    retrieved_context: str
     citations: list[dict[str, Any]]
     pending_action: dict[str, Any] | None
     step_count: int
@@ -51,6 +53,8 @@ def initial_state(
         slots={},
         plan=[],
         tool_results=[],
+        retrieved_docs=[],
+        retrieved_context="",
         citations=[],
         pending_action=None,
         step_count=0,

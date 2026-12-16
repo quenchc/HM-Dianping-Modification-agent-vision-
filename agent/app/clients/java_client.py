@@ -84,6 +84,113 @@ class JavaToolClient:
             "get_profile", "/internal/agent/profile", ctx, {"limit": limit}, {"limit": limit}
         )
 
+    # ---- RAG 服务级接口（M5-02 / M5-07）----
+    # 使用 Java 在同步事件里签发的服务令牌（sub=0，scope=tools:read + rag:sync），
+    # 不代表任何终端用户，因此不带 X-User-Id。
+
+    async def list_rag_docs(
+        self,
+        token: str,
+        doc_type: str,
+        *,
+        updated_after: str | None = None,
+        page: int = 1,
+        size: int = 100,
+        trace_id: str = "",
+    ) -> ToolResult:
+        params = {
+            "docType": doc_type,
+            "updatedAfter": updated_after,
+            "page": page,
+            "size": size,
+        }
+        return await self._service_get(
+            "list_rag_docs",
+            "/internal/agent/rag/docs",
+            token,
+            params,
+            {"docType": doc_type, "page": page, "size": size},
+            trace_id,
+        )
+
+    async def get_rag_doc(
+        self,
+        token: str,
+        doc_type: str,
+        source_id: int,
+        *,
+        trace_id: str = "",
+    ) -> ToolResult:
+        return await self._service_get(
+            "get_rag_doc",
+            f"/internal/agent/rag/docs/{doc_type}/{source_id}",
+            token,
+            None,
+            {"docType": doc_type, "sourceId": source_id},
+            trace_id,
+        )
+
+    async def report_rag_status(
+        self,
+        token: str,
+        items: list[dict[str, Any]],
+        *,
+        trace_id: str = "",
+    ) -> ToolResult:
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "X-Trace-Id": trace_id,
+            "Content-Type": "application/json",
+        }
+        started = time.perf_counter()
+        try:
+            response = await self._client.post(
+                "/internal/agent/rag/docs/status",
+                json={"items": items},
+                headers=headers,
+            )
+        except httpx.HTTPError as exc:
+            return ToolResult(
+                tool="report_rag_status",
+                ok=False,
+                code="TOOL_UNAVAILABLE",
+                message=f"状态回写失败：{exc.__class__.__name__}",
+                retryable=True,
+                arguments={"count": len(items)},
+            )
+        latency = int((time.perf_counter() - started) * 1000)
+        return self._to_result("report_rag_status", response, {"count": len(items)}, latency)
+
+    async def recent_conversation(self, ctx: ToolContext, limit: int = 6) -> ToolResult:
+        """会话历史由 Java 维护；M5 只用于上下文拼装的预留接口。"""
+        return ToolResult(tool="recent_conversation", ok=True, data={"items": []})
+
+    async def _service_get(
+        self,
+        tool: str,
+        path: str,
+        token: str,
+        params: dict[str, Any] | None,
+        arguments: dict[str, Any],
+        trace_id: str,
+    ) -> ToolResult:
+        clean_params = {key: value for key, value in (params or {}).items() if value is not None}
+        headers = {"Authorization": f"Bearer {token}", "X-Trace-Id": trace_id}
+        started = time.perf_counter()
+        try:
+            response = await self._client.get(path, params=clean_params, headers=headers)
+        except httpx.HTTPError as exc:
+            return ToolResult(
+                tool=tool,
+                ok=False,
+                code="TOOL_UNAVAILABLE",
+                message=f"RAG 取数失败：{exc.__class__.__name__}",
+                retryable=True,
+                arguments=arguments,
+            )
+        latency = int((time.perf_counter() - started) * 1000)
+        return self._to_result(tool, response, arguments, latency)
+
     async def _get(
         self,
         tool: str,

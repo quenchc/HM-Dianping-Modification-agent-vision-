@@ -30,15 +30,19 @@ class ChatService:
         llm: LLMProvider,
         client: JavaToolClient,
         graph: Any | None = None,
+        rag: Any | None = None,
     ) -> None:
         self._settings = settings
         self._llm = llm
         self._client = client
+        self._rag = rag
         self._registry = ToolRegistry(client, default_timeout=settings.tool_timeout_seconds)
-        self._graph = graph or build_graph(AgentNodes(llm, self._registry, settings))
+        self._graph = graph or build_graph(AgentNodes(llm, self._registry, settings, rag))
 
     async def aclose(self) -> None:
         await self._client.aclose()
+        if self._rag is not None:
+            await self._rag.aclose()
 
     async def stream(
         self,

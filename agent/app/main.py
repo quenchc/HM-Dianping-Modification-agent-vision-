@@ -16,6 +16,7 @@ from .clients.java_client import JavaToolClient
 from .clients.llm import create_llm_provider
 from .config import Settings, get_settings
 from .observability.logging import TraceIdMiddleware, configure_logging
+from .rag.service import RagService
 from .security.hmac import HmacError, HmacVerifier
 from .services.chat_service import ChatService
 
@@ -28,6 +29,7 @@ def create_app(settings: Settings | None = None, chat_service: ChatService | Non
 
     service = chat_service
     owns_service = service is None
+    rag = None
     if service is None:
         provider = create_llm_provider(settings)
         client = JavaToolClient(
@@ -36,7 +38,8 @@ def create_app(settings: Settings | None = None, chat_service: ChatService | Non
             read_timeout_ms=settings.java_read_timeout_ms,
             max_retries=settings.java_max_retries,
         )
-        service = ChatService(settings, provider, client)
+        rag = RagService(settings, client)
+        service = ChatService(settings, provider, client, rag=rag)
 
     verifier = HmacVerifier(
         settings.agent_internal_token,
@@ -56,6 +59,18 @@ def create_app(settings: Settings | None = None, chat_service: ChatService | Non
         )
         if not settings.agent_internal_token:
             logger.warning("agent_internal_token_missing", detail="Java → Python 调用会被 503 拒绝")
+        if rag is not None and settings.rag_enabled:
+            try:
+                await rag.start()
+                logger.info(
+                    "rag_started",
+                    embedding=rag.embedder.stats().get("mode"),
+                    rerank=rag.reranker.stats().get("mode"),
+                    collection=settings.qdrant_collection,
+                    qdrant_mode=settings.qdrant_mode,
+                )
+            except Exception as exc:  # noqa: BLE001 - 向量库不可用时进入只读降级
+                logger.warning("rag_start_failed", error=exc.__class__.__name__, detail=str(exc)[:200])
         yield
         if owns_service and service is not None:
             await service.aclose()
@@ -69,6 +84,7 @@ def create_app(settings: Settings | None = None, chat_service: ChatService | Non
     )
     app.state.settings = settings
     app.state.chat_service = service
+    app.state.rag_service = rag
     app.state.hmac_verifier = verifier
 
     app.add_middleware(TraceIdMiddleware)

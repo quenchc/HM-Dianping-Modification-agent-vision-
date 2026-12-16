@@ -138,6 +138,9 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>
                 <configuration>
+                    <!-- Spring MVC 的 @RequestParam 未写 name 时依赖编译期参数名；
+                         不开启 -parameters 会在部分控制器上出现“Name for argument not specified” -->
+                    <parameters>true</parameters>
                     <!-- JDK 23+ 默认不再自动启用注解处理，必须显式配置 processor path；
                          JDK 8/11 下这组配置同样有效，Lombok 会被正常加载 -->
                     <annotationProcessorPaths>

@@ -108,6 +108,8 @@ flowchart LR
 **Gate G1-B 业务事件门禁（随 M2 / M5 / M6 验收）**
 
 - 五类事件由真实业务生产与消费：秒杀订单（M2）、订单超时（M2）、内容变更（M5）、用户行为（M6）、Agent 审计（M6）。
+
+> **G1-B 进度（2026-11-24）**：内容变更事件已闭环——店铺新增/修改与博客发布生产 `CONTENT_CHANGED`，`ContentChangeConsumer`（组 `hmdp-index-consumer`）调用 Python `/internal/rag/sync` 并回写索引状态；真机 30 秒可见性由 `verify-m5.ps1` 验证。用户行为与审计事件的完整消费仍随 M6 验收。
 - 人为停掉消费者可观察到堆积增长，恢复后回落。
 - 各消费组死信数量可观测，且与业务错误率吻合。
 - 上述证据由对应模块提供，全部完成后 G1-B 签字。
@@ -218,19 +220,19 @@ flowchart LR
 
 | 编号 | 任务 | 关键动作与涉及文件 | 产出 | 验收标准 | 依赖 |
 | --- | --- | --- | --- | --- | --- |
-| ☐ M5-01 | 文档模型 | 执行 `tb_rag_document` DDL；定义 `doc_type`、`source_id`、`content_hash`、`version`、`status`；约定店铺、博客、评论、FAQ 四类元数据 | 表、模型、元数据规范 | 四类文档字段齐全；同一 `doc_type+source_id` 唯一；软删除可查 | M2-01 |
-| ☐ M5-02 | 批量取数接口 | **设计文档 5.2 未列此接口**。新增 Java 内部接口 `GET /internal/agent/rag/docs`：按 `docType`、`updatedAfter`、分页返回店铺/博客/评论/FAQ 的规范化文档；供 Python 全量与增量拉取 | 批量取数 API | 支持分页与增量时间过滤；单页大小可控；越权与 scope 校验生效 | M3-03 |
-| ☐ M5-03 | 切分器 | 实现四类切分：店铺一条一文档（300–600 字）；博客 300–500 token、重叠 60；评论每 20 条聚合；FAQ 一问一答；保留标题与元数据 | `chunker.py` 与单测 | 切分后不丢店名、菜名、价格；块大小在范围内；边界用例通过 | M5-01 |
-| ☐ M5-04 | Embedding 客户端 | 接通义 `text-embedding-v3`：1024 维、批量 10、并发 4、429 指数退避、按内容 SHA-256 缓存、记录 token 消耗 | `embedding.py` | 单条与批量均可用；缓存命中不重复调用；429 能恢复；向量维度校验 | M4-02 |
-| ☐ M5-05 | Qdrant 集合 | 创建集合：dense 1024 维 Cosine、sparse、HNSW `m=16/ef_construct=100`；建 payload 索引：doc_type、city、type_id、shop_id、avg_price、score、updated_at；创建别名 | 集合初始化脚本 | 集合与索引创建成功；按 city/type/price 过滤生效；别名可查询 | M0-04、M5-04 |
-| ☐ M5-06 | 稀疏向量 | 用 jieba 分词 + BM25 生成稀疏向量，词项哈希到 `uint32`；查询侧同一套分词与权重；写单测 | `sparse.py` | 店名、菜名等专有词能被稀疏召回；空文档与停用词不报错 | M5-03 |
-| ☐ M5-07 | 索引写入与幂等 | 实现 upsert/delete：点 ID 用 `uuid5(doc_type:source_id:chunk_no:version)`；按 `source_id` 删除旧版本；更新 `tb_rag_document` 的 hash、version、chunk_count、status | `ingest.py` | 同一文档重复索引不产生重复点；内容未变跳过 embedding；删除后检索不到 | M5-05、M5-06 |
-| ☐ M5-08 | 混合检索与 RRF | 实现 Query API：dense Top 40 + sparse Top 40，`fusion=rrf`，Top 20；支持 city/type/price/shop_id 过滤；过滤条件做类型校验 | `retriever.py` | 单路与混合检索均可运行；RRF 结果稳定；错误过滤不会导致 0 结果 | M5-07 |
-| ☐ M5-09 | 重排 | 接通义 `gte-rerank`：20 条精排到 6 条；超时 500ms；失败回退 RRF 顺序；记录耗时与分数 | `rerank.py` | 重排可用；超时不影响回答；分数可用于阈值过滤 | M5-04、M5-08 |
-| ☐ M5-10 | 上下文与引用 | 拼装系统提示词、画像摘要、Top 6 文档（每篇截断 800 token）、最近 6 轮对话；生成 `[n]` 引用；输出 `sources` 事件与来源链接 | 上下文构建器、引用映射 | 每个事实性陈述有引用；引用编号与来源一一对应；上下文不超预算 | M5-09、M4-11 |
-| ☐ M5-11 | 内容变更同步 | 商铺/博客/评论写操作发布 `CONTENT_CHANGED`；Java 消费者调 Python `/internal/rag/sync`；Python 通过 M5-02 拉取最新数据并增量索引；失败重试与告警 | 事件生产、消费、同步接口 | 修改店铺后 30 秒内检索到新内容；删除后检索不到；重复事件不重复索引 | M1-06、M5-07 |
-| ☐ M5-12 | 全量重建 | 脚本：新建 `_next` 集合 → 分页拉取 → 切分 → embedding → 写入 → 校验数量与抽样检索 → 别名原子切换；保留旧集合用于回滚 | 重建脚本与回滚说明 | 重建期间线上查询不受影响；切换后结果正确；可回滚 | M5-07、M5-11 |
-| ☐ M5-13 | 评测集与指标 | 建 60 条黄金问题（五类各 12 条）；脚本计算 Recall@5、MRR、nDCG@10、引用准确率、检索 P95；人工抽检 20% | 评测集、评测脚本、基线报告 | Recall@5 ≥ 0.80；引用准确率 ≥ 0.95；检索 P95 < 300ms；报告可复现 | M5-10 |
+| ☑ M5-01 | 文档模型 | 执行 `tb_rag_document` DDL；定义 `doc_type`、`source_id`、`content_hash`、`version`、`status`；约定店铺、博客、评论、FAQ 四类元数据 | 表、模型、元数据规范 | 四类文档字段齐全；同一 `doc_type+source_id` 唯一；软删除可查 | M2-01 |
+| ☑ M5-02 | 批量取数接口 | **设计文档 5.2 未列此接口**。新增 Java 内部接口 `GET /internal/agent/rag/docs`：按 `docType`、`updatedAfter`、分页返回店铺/博客/评论/FAQ 的规范化文档；供 Python 全量与增量拉取 | 批量取数 API | 支持分页与增量时间过滤；单页大小可控；越权与 scope 校验生效 | M3-03 |
+| ☑ M5-03 | 切分器 | 实现四类切分：店铺一条一文档（300–600 字）；博客 300–500 token、重叠 60；评论每 20 条聚合；FAQ 一问一答；保留标题与元数据 | `chunker.py` 与单测 | 切分后不丢店名、菜名、价格；块大小在范围内；边界用例通过 | M5-01 |
+| ☑ M5-04 | Embedding 客户端 | 接通义 `text-embedding-v3`：1024 维、批量 10、并发 4、429 指数退避、按内容 SHA-256 缓存、记录 token 消耗 | `embedding.py` | 单条与批量均可用；缓存命中不重复调用；429 能恢复；向量维度校验 | M4-02 |
+| ☑ M5-05 | Qdrant 集合 | 创建集合：dense 1024 维 Cosine、sparse、HNSW `m=16/ef_construct=100`；建 payload 索引：doc_type、city、type_id、shop_id、avg_price、score、updated_at；创建别名 | 集合初始化脚本 | 集合与索引创建成功；按 city/type/price 过滤生效；别名可查询 | M0-04、M5-04 |
+| ☑ M5-06 | 稀疏向量 | 用 jieba 分词 + BM25 生成稀疏向量，词项哈希到 `uint32`；查询侧同一套分词与权重；写单测 | `sparse.py` | 店名、菜名等专有词能被稀疏召回；空文档与停用词不报错 | M5-03 |
+| ☑ M5-07 | 索引写入与幂等 | 实现 upsert/delete：点 ID 用 `uuid5(doc_type:source_id:chunk_no:version)`；按 `source_id` 删除旧版本；更新 `tb_rag_document` 的 hash、version、chunk_count、status | `ingest.py` | 同一文档重复索引不产生重复点；内容未变跳过 embedding；删除后检索不到 | M5-05、M5-06 |
+| ☑ M5-08 | 混合检索与 RRF | 实现 Query API：dense Top 40 + sparse Top 40，`fusion=rrf`，Top 20；支持 city/type/price/shop_id 过滤；过滤条件做类型校验 | `retriever.py` | 单路与混合检索均可运行；RRF 结果稳定；错误过滤不会导致 0 结果 | M5-07 |
+| ☑ M5-09 | 重排 | 接通义 `gte-rerank`：20 条精排到 6 条；超时 500ms；失败回退 RRF 顺序；记录耗时与分数 | `rerank.py` | 重排可用；超时不影响回答；分数可用于阈值过滤 | M5-04、M5-08 |
+| ☑ M5-10 | 上下文与引用 | 拼装系统提示词、画像摘要、Top 6 文档（每篇截断 800 token）、最近 6 轮对话；生成 `[n]` 引用；输出 `sources` 事件与来源链接 | 上下文构建器、引用映射 | 每个事实性陈述有引用；引用编号与来源一一对应；上下文不超预算 | M5-09、M4-11 |
+| ☑ M5-11 | 内容变更同步 | 商铺/博客/评论写操作发布 `CONTENT_CHANGED`；Java 消费者调 Python `/internal/rag/sync`；Python 通过 M5-02 拉取最新数据并增量索引；失败重试与告警 | 事件生产、消费、同步接口 | 修改店铺后 30 秒内检索到新内容；删除后检索不到；重复事件不重复索引 | M1-06、M5-07 |
+| ☑ M5-12 | 全量重建 | 脚本：新建 `_next` 集合 → 分页拉取 → 切分 → embedding → 写入 → 校验数量与抽样检索 → 别名原子切换；保留旧集合用于回滚 | 重建脚本与回滚说明 | 重建期间线上查询不受影响；切换后结果正确；可回滚 | M5-07、M5-11 |
+| ☑ M5-13 | 评测集与指标 | 建 60 条黄金问题（五类各 12 条）；脚本计算 Recall@5、MRR、nDCG@10、引用准确率、检索 P95；人工抽检 20% | 评测集、评测脚本、基线报告 | Recall@5 ≥ 0.80；引用准确率 ≥ 0.95；检索 P95 < 300ms；报告可复现 | M5-10 |
 
 **Gate G5**
 
@@ -239,6 +241,8 @@ flowchart LR
 - 回答中的引用可点击、可回溯到原文；没有依据时明确说“没查到”。
 - Qdrant 不可用时能回落到关键词检索，而不是直接报错。
 - 全量重建可完成且可回滚，重建期间线上可用。
+
+> **执行记录（2026-12-09）**：M5 **G5 通过，M5 关闭，允许开 M6**。真机 `scripts/verify-m5.ps1` **PASS=28 / FAIL=0 / SKIP=0**（`docs/evidence/m5-verify-20261209-164647.log`）：四类文档取数、401/403/400 fail-closed、全量重建与别名切换、旧集合保留、索引数量与源数据一致、修改店铺 30 秒内同步、FAQ 删除 status=0 且点数 32→31、恢复后 status=1 且点数回到 32。评测（真实 Qdrant，`embedding=mock`）：Recall@5 **0.9792**、MRR **0.8085**、nDCG@10 **0.8573**、引用准确率 **0.9792**、P95 **15.28ms**、越界拒答率 **0.9167**（`docs/evidence/m5-eval-20261209-164647.json`）。沙箱 Python **88**、Java **126**（+18，2 skip）。真机四轮修复：代理劫持回环 → `trust_env=False`；异常映射未覆盖新控制器；PS 单元素数组折叠 / 中文 JSON 编码 / 原生 stderr；javac 缺 `-parameters`；评论无源数据 → 管理端验收评论；状态回写 `updateById` 覆盖 `ON UPDATE`；固定 `_next` 重建会删线上集合 → 改时间戳集合名。**遗留**：真实语义基线需配置 `DASHSCOPE_API_KEY` 后重跑 eval（`embedding=real`），不阻塞 M6，但面试前必须补。设计口径见 `docs/backend-agent-design.md` 4.7，决策见 `docs/decisions/M5-decisions.md`，报告见 `docs/M5-execution-report.md`。
 
 ---
 

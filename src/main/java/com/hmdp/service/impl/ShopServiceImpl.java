@@ -5,7 +5,9 @@ import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.Shop;
+import com.hmdp.internal.rag.ContentChangePublisher;
 import com.hmdp.mapper.ShopMapper;
+import com.hmdp.seckill.AfterCommit;
 import com.hmdp.service.IShopService;
 import com.hmdp.utils.SystemConstants;
 import org.springframework.data.geo.Circle;
@@ -41,6 +43,9 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
 
     @Resource
     private StringRedisTemplate stringRedisTemplate;
+
+    @Resource
+    private ContentChangePublisher contentChangePublisher;
 
     /** 附近搜索半径（公里） */
     private static final double NEARBY_RADIUS_KM = 5.0;
@@ -80,6 +85,8 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
         stringRedisTemplate.delete(CACHE_SHOP_KEY + id);
         // 维护 Geo + 热度索引
         indexGeo(shop);
+        // M5-11：事务提交后再发内容变更事件，避免消费者读到未提交的旧数据
+        AfterCommit.run(() -> contentChangePublisher.shopChanged(id));
         return Result.ok();
     }
 
@@ -88,6 +95,10 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
         boolean saved = super.save(shop);
         if (saved) {
             indexGeo(shop);
+            if (shop.getId() != null) {
+                Long shopId = shop.getId();
+                AfterCommit.run(() -> contentChangePublisher.shopChanged(shopId));
+            }
         }
         return saved;
     }

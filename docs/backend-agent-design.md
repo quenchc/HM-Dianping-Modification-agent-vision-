@@ -735,6 +735,9 @@ CREATE TABLE tb_mq_admin_audit (
 | POST | `/internal/agent/seckill/{id}` | 新增 | 秒杀，返回 requestId |
 | GET | `/internal/agent/orders/result/{requestId}` | 新增 | 订单结果 |
 | GET/PUT | `/internal/agent/profile` | 新增 | 用户画像读写 |
+| GET | `/internal/agent/rag/docs` | 新增（M5） | RAG 批量取数，按类型/更新时间分页 |
+| GET | `/internal/agent/rag/docs/{docType}/{sourceId}` | 新增（M5） | 单文档取数，供增量同步 |
+| POST | `/internal/agent/rag/docs/status` | 新增（M5） | 索引状态回写，scope=rag:sync |
 
 ### 3.9 MQ 故障矩阵
 
@@ -1149,6 +1152,17 @@ RRF 公式：`score = Σ 1 / (k + rank_i)`，`k=60`。它的好处是不需要�
 
 召回不够时按顺序排查：过滤条件是否过严 → 查询改写是否丢失关键词 → 切分是否把关键信息切断 → embedding 是否适合该语料 → 是否需要补充稀疏权重。不要一上来就换模型。
 
+**M5 实现口径**：
+
+- 文档源头统一由 M5-02 提供：`shop` 一条店铺一个文档；`blog` 一篇博文；`comment` 按店铺聚合并按 20 条切块；`faq` 一问一答。Java 只拼规范化正文与元数据，切分/向量化全部在 Python。
+- `tb_rag_document` 由 Java 独占写入。Python 不直连数据库，索引完成后通过 `POST /internal/agent/rag/docs/status` 回写 `contentHash/version/chunkCount/status`；同一 `doc_type+source_id` 一行，重复回写幂等。
+- 服务令牌：Java 消费 `CONTENT_CHANGED` 时签发 `sub=0`、scope 为 `tools:read + rag:sync` 的短时令牌，随同步请求传给 Python；该令牌不代表任何终端用户，`InternalAuthFilter` 不要求 `X-User-Id`。
+- Embedding 缓存默认落本地文件（内容 SHA-256 键），配置 `EMBEDDING_CACHE_REDIS_URL` 后优先写 Redis（TTL 30 天）；缓存键包含模型名与 `text_type`，文档向量与查询向量不会互相复用。
+- 降级：`EMBEDDING_MODE=auto` 时无 `DASHSCOPE_API_KEY` 自动使用确定性哈希向量（仅用于离线验证）；Qdrant 不可用时检索回落到 Python 本地关键词索引，回答仍带来源编号，不做无依据生成。
+- 重排后增加最低相关度阈值（默认 0.05）：低于阈值的文档全部丢弃，知识问题明确回答“暂时没有查到”，避免越界问题硬答。
+- 引用事件：`sources` 的 `items[]` 字段为 `n/docType/sourceId/title/url/snippet/score/source`；`n` 与上下文中的 `[n]` 一一对应，`source=keyword-fallback` 时前端可提示“未使用语义检索”。
+- 重建：新建 `<base>_next` 集合 → 全量索引 → 校验点数 → 一次 `update_collection_aliases` 原子切换；旧集合保留，`scripts/rollback-rag.ps1` 可把别名切回。
+
 ### 4.8 提示词体系
 
 系统提示词固定六段：角色与边界、可用能力、工具使用策略、引用规范、安全规则、输出格式。工具描述单独维护，不写进系统提示词，避免每次改工具都动主提示词。
@@ -1275,7 +1289,7 @@ data: {"messageId":"m-01","usage":{"input":2810,"output":436},"finishReason":"st
 | GET | `/internal/health` | 无 | Qdrant、Redis、模型连通性 |
 | GET | `/health` | 无 | BFF 探活用；返回 Java/Qdrant 依赖状态与 LLM 模式 |
 
-M4 实现：`/v1/chat/stream` 已可用；`/v1/chat/resume` 与 `/internal/rag/*` 返回 501，留到 M6/M5。`/health` 与 `/internal/health` 只监听回环地址，供 Java BFF 和运维脚本调用。
+M4 实现：`/v1/chat/stream` 与 `/health` 已可用；`/v1/chat/resume` 返回 501，留到 M6。M5 实现：`/internal/rag/sync`、`/internal/rag/rebuild` 使用 HMAC + 服务令牌；新增 `GET /internal/rag/stats` 供运维与验收脚本读取点数、embedding/rerank 模式与最近同步结果。/health 与 /internal/health 只监听回环地址，供 Java BFF 和运维脚本调用。
 
 Java 内部工具接口：
 
@@ -1289,8 +1303,12 @@ Java 内部工具接口：
 | GET | `/internal/agent/orders/result/{requestId}` | `tools:read` | — |
 | GET | `/internal/agent/profile` | `tools:read` | — |
 | PUT | `/internal/agent/profile` | `tools:profile` | `Idempotency-Key` |
+| GET | `/internal/agent/rag/docs` | `tools:read` | — |
+| GET | `/internal/agent/rag/docs/{docType}/{sourceId}` | `tools:read` | — |
+| POST | `/internal/agent/rag/docs/status` | `rag:sync` | 幂等 upsert |
+| GET | `/internal/agent/rag/status` | `rag:sync` | — |
 
-说明：M3 实现前七个接口；`PUT /profile` 属于 M6 画像写入，M3 只预留 scope 与错误码。
+说明：M3 实现前七个接口；`PUT /profile` 属于 M6 画像写入，M3 只预留 scope 与错误码。M5 新增 RAG 取数与状态回写：取数供 Python 全量/增量拉取（支持 `docType`、`updatedAfter`、`page`、`size`），状态回写用于 `tb_rag_document`。索引任务使用 Java 签发的服务令牌（`sub=0`，scope 为 `tools:read + rag:sync`），不代表终端用户，因此不携带 `X-User-Id`。M5 同步链路：`CONTENT_CHANGED` → `ContentChangeConsumer` → `POST /internal/rag/sync`（HMAC）→ Python 回调上述接口 → 索引完成后回写状态。
 
 写接口示例：
 
