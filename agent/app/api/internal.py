@@ -137,3 +137,27 @@ async def rag_stats(request: Request) -> JSONResponse:
             status_code=503,
             content={"code": "RAG_STATS_FAILED", "message": str(exc)[:200]},
         )
+
+
+@router.delete("/sessions/{user_id}/{session_id}/checkpoint")
+async def delete_session_checkpoint(
+    user_id: int, session_id: str, request: Request
+) -> JSONResponse:
+    """M6-11：Java BFF 删除会话时同步清理 Python LangGraph checkpointer。"""
+    try:
+        body = await request.body()
+        headers = {key.lower(): value for key, value in request.headers.items()}
+        request.app.state.hmac_verifier.verify(request.method, request.url.path, body, headers)
+        chat_service = request.app.state.chat_service
+        cleared = await chat_service.delete_checkpoint(user_id, session_id)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "ok",
+                "data": {"userId": user_id, "sessionId": session_id, "cleared": cleared},
+            },
+        )
+    except HmacError as exc:
+        return JSONResponse(
+            status_code=exc.http_status, content={"code": exc.code, "message": exc.message}
+        )

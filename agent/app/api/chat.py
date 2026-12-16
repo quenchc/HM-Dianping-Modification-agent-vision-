@@ -75,16 +75,46 @@ async def chat_stream(request: Request) -> StreamingResponse:
 
 
 @router.post("/chat/resume")
-async def chat_resume(request: Request) -> JSONResponse:
+async def chat_resume(request: Request) -> StreamingResponse:
     body = await _read_and_verify(request)
     payload = ResumeRequest.model_validate_json(body)
-    # M6-07 实现 interrupt() 恢复；M4 先明确返回未实现，避免前端误以为写操作成功。
-    return JSONResponse(
-        status_code=501,
-        content={
-            "code": "NOT_IMPLEMENTED",
-            "message": "确认恢复链路在 M6 接入",
-            "data": {"actionId": payload.actionId, "sessionId": payload.sessionId},
+    service: ChatService = request.app.state.chat_service
+    trace_id = getattr(request.state, "trace_id", None) or payload.traceId or ""
+
+    async def generator() -> AsyncIterator[str]:
+        try:
+            async for event in service.resume(
+                user_id=payload.userId,
+                session_id=payload.sessionId,
+                action_id=payload.actionId,
+                approved=payload.approved,
+                trace_id=trace_id,
+                delegation_token=payload.delegationToken,
+                confirmed_at=payload.confirmedAt,
+            ):
+                yield _sse(event)
+        except HmacError as exc:
+            yield _sse(AgentEvent(event="error", data={"code": exc.code, "message": exc.message}))
+        except Exception as exc:  # noqa: BLE001
+            logger.error("chat_resume_failed", trace_id=trace_id, error=exc.__class__.__name__)
+            yield _sse(
+                AgentEvent(
+                    event="error",
+                    data={
+                        "code": "AGENT_INTERNAL_ERROR",
+                        "message": "恢复写操作失败，请稍后重试",
+                        "retryable": False,
+                    },
+                )
+            )
+
+    return StreamingResponse(
+        generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
         },
     )
 

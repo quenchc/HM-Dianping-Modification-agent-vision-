@@ -5,6 +5,7 @@ import com.hmdp.internal.auth.InternalPrincipal;
 import com.hmdp.internal.auth.RequireScope;
 import com.hmdp.internal.dto.ListResult;
 import com.hmdp.internal.dto.ProfileResponse;
+import com.hmdp.internal.dto.ProfileUpdateRequest;
 import com.hmdp.internal.dto.ShopDetail;
 import com.hmdp.internal.dto.ShopSummary;
 import com.hmdp.internal.dto.VoucherSummary;
@@ -13,6 +14,7 @@ import com.hmdp.internal.read.InternalAgentReadService;
 import com.hmdp.internal.write.AgentIdempotencyService;
 import com.hmdp.internal.write.VoucherClaimService;
 import com.hmdp.mq.support.TraceContext;
+import com.hmdp.profile.UserPreferenceService;
 import com.hmdp.seckill.SeckillResultVO;
 import com.hmdp.seckill.SeckillSubmitResult;
 import com.hmdp.service.IVoucherOrderService;
@@ -21,6 +23,8 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -28,6 +32,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import javax.annotation.Resource;
 import javax.servlet.http.HttpServletRequest;
+import javax.validation.Valid;
 import java.util.function.Supplier;
 
 /**
@@ -61,6 +66,9 @@ public class InternalAgentController {
 
     @Resource
     private IdempotencyKeyResolver idempotencyKeyResolver;
+
+    @Resource
+    private UserPreferenceService userPreferenceService;
 
     @GetMapping("/shops/search")
     @RequireScope(DelegationTokenService.SCOPE_READ)
@@ -132,6 +140,20 @@ public class InternalAgentController {
         }
         InternalPrincipal principal = requirePrincipal(request);
         return ok(readService.profile(principal.getUserId(), limit));
+    }
+
+    @PutMapping("/profile")
+    @RequireScope(DelegationTokenService.SCOPE_PROFILE)
+    public ResponseEntity<InternalApiResponse<?>> updateProfile(
+            @Valid @RequestBody ProfileUpdateRequest body,
+            @RequestHeader(value = IdempotencyKeyResolver.HEADER, required = false) String idempotencyKey,
+            HttpServletRequest request) {
+        InternalPrincipal principal = requirePrincipal(request);
+        return executeIdempotent("update_preference", principal, idempotencyKey, request, () -> {
+            ProfileResponse updated = userPreferenceService.updateExplicit(
+                    principal.getUserId(), body.getTags(), body.getEvidence());
+            return ResponseEntity.ok(InternalApiResponse.ok(updated, TraceContext.currentTraceId()));
+        });
     }
 
     @PostMapping("/vouchers/{id}/claim")

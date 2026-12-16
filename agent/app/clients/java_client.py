@@ -22,6 +22,7 @@ class ToolContext:
     session_id: str
     trace_id: str
     delegation_token: str
+    confirmed_at: str | None = None
 
 
 class JavaToolClient:
@@ -82,6 +83,58 @@ class JavaToolClient:
     async def get_profile(self, ctx: ToolContext, limit: int = 8) -> ToolResult:
         return await self._get(
             "get_profile", "/internal/agent/profile", ctx, {"limit": limit}, {"limit": limit}
+        )
+
+    async def get_order_result(self, ctx: ToolContext, request_id: str) -> ToolResult:
+        return await self._get(
+            "get_order_result",
+            f"/internal/agent/orders/result/{request_id}",
+            ctx,
+            None,
+            {"request_id": request_id},
+        )
+
+    async def claim_voucher(
+        self, ctx: ToolContext, voucher_id: int, idempotency_key: str
+    ) -> ToolResult:
+        return await self._write(
+            "POST",
+            "claim_voucher",
+            f"/internal/agent/vouchers/{voucher_id}/claim",
+            ctx,
+            idempotency_key=idempotency_key,
+            body={},
+            arguments={"voucher_id": voucher_id, "idempotency_key": idempotency_key},
+        )
+
+    async def seckill_voucher(
+        self, ctx: ToolContext, voucher_id: int, idempotency_key: str
+    ) -> ToolResult:
+        return await self._write(
+            "POST",
+            "seckill_voucher",
+            f"/internal/agent/seckill/{voucher_id}",
+            ctx,
+            idempotency_key=idempotency_key,
+            body={},
+            arguments={"voucher_id": voucher_id, "idempotency_key": idempotency_key},
+        )
+
+    async def update_preference(
+        self,
+        ctx: ToolContext,
+        tags: list[str],
+        evidence: str | None,
+        idempotency_key: str,
+    ) -> ToolResult:
+        return await self._write(
+            "PUT",
+            "update_preference",
+            "/internal/agent/profile",
+            ctx,
+            idempotency_key=idempotency_key,
+            body={"tags": tags, "evidence": evidence or "用户对话中明确表达"},
+            arguments={"tags": tags, "evidence": evidence},
         )
 
     # ---- RAG 服务级接口（M5-02 / M5-07）----
@@ -253,6 +306,77 @@ class JavaToolClient:
         self._record(tool, last_error)
         return last_error
 
+    async def _write(
+        self,
+        method: str,
+        tool: str,
+        path: str,
+        ctx: ToolContext,
+        *,
+        idempotency_key: str,
+        body: dict[str, Any],
+        arguments: dict[str, Any],
+    ) -> ToolResult:
+        """写接口严格不自动重试，超时/故障返回明确状态，由幂等键查状态或人工重试。"""
+        if self._is_open(tool):
+            return ToolResult(
+                tool=tool,
+                ok=False,
+                code="TOOL_CIRCUIT_OPEN",
+                message="写工具暂时不可用（熔断中）",
+                retryable=False,
+                arguments=arguments,
+            )
+        headers = {
+            "Authorization": f"Bearer {ctx.delegation_token}",
+            "X-Trace-Id": ctx.trace_id,
+            "X-Session-Id": ctx.session_id,
+            "X-User-Id": str(ctx.user_id),
+            "Idempotency-Key": idempotency_key,
+            "Content-Type": "application/json",
+        }
+        if ctx.confirmed_at:
+            headers["X-Action-Confirmed-At"] = ctx.confirmed_at
+        started = time.perf_counter()
+        try:
+            response = await self._client.request(
+                method,
+                path,
+                json=body,
+                headers=headers,
+                timeout=httpx.Timeout(connect=0.5, read=3.0, write=3.0, pool=3.0),
+            )
+            latency = int((time.perf_counter() - started) * 1000)
+            result = self._to_result(tool, response, arguments, latency)
+            # 写工具不自动重试
+            result = result.model_copy(update={"retryable": False})
+            self._record(tool, result)
+            return result
+        except httpx.TimeoutException:
+            result = ToolResult(
+                tool=tool,
+                ok=False,
+                code="TOOL_TIMEOUT",
+                message="写操作响应超时，结果未知，请勿盲目重复提交",
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                retryable=False,
+                arguments=arguments,
+            )
+            self._record(tool, result)
+            return result
+        except httpx.HTTPError as exc:
+            result = ToolResult(
+                tool=tool,
+                ok=False,
+                code="TOOL_UNAVAILABLE",
+                message=f"写操作调用失败：{exc.__class__.__name__}",
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                retryable=False,
+                arguments=arguments,
+            )
+            self._record(tool, result)
+            return result
+
     def _to_result(
         self, tool: str, response: httpx.Response, arguments: dict[str, Any], latency: int
     ) -> ToolResult:
@@ -263,7 +387,7 @@ class JavaToolClient:
             body = {}
         code = body.get("code") or f"HTTP_{status}"
         message = body.get("message") or response.text[:200]
-        if status == 200 and code == "OK":
+        if status in (200, 202) and code == "OK":
             return ToolResult(
                 tool=tool,
                 ok=True,

@@ -27,6 +27,9 @@ class Slots(BaseModel):
     max_avg_price: int | None = Field(default=None, ge=0)
     shop_id: int | None = Field(default=None, gt=0)
     voucher_id: int | None = Field(default=None, gt=0)
+    request_id: str | None = None
+    action: str | None = None
+    preference_tags: list[str] = Field(default_factory=list)
     x: float | None = Field(default=None, ge=-180, le=180)
     y: float | None = Field(default=None, ge=-90, le=90)
     page: int = Field(default=1, ge=1)

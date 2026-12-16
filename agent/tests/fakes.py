@@ -15,6 +15,10 @@ class FakeJavaClient:
         self.detail_result: ToolResult | None = None
         self.voucher_result: ToolResult | None = None
         self.profile_result: ToolResult | None = None
+        self.claim_result: ToolResult | None = None
+        self.seckill_result: ToolResult | None = None
+        self.order_result: ToolResult | None = None
+        self.update_profile_result: ToolResult | None = None
         self.delay_seconds = 0.0
 
     async def get_profile(self, ctx: ToolContext, limit: int = 8) -> ToolResult:
@@ -68,7 +72,96 @@ class FakeJavaClient:
         return ToolResult(
             tool="list_vouchers",
             ok=True,
-            data={"items": [{"title": "满 100 减 30"}], "total": 1, "truncated": False},
+            data={
+                "items": [
+                    {
+                        "id": arguments.get("voucher_id") or 1,
+                        "shopId": 1,
+                        "title": "满 100 减 30",
+                        "payValue": 7000,
+                        "actualValue": 10000,
+                        "type": 0,
+                    }
+                ],
+                "total": 1,
+                "truncated": False,
+            },
+        )
+
+    async def claim_voucher(
+        self, ctx: ToolContext, voucher_id: int, idempotency_key: str
+    ) -> ToolResult:
+        self.calls.append(
+            (
+                "claim_voucher",
+                {
+                    "voucher_id": voucher_id,
+                    "idempotency_key": idempotency_key,
+                    "confirmed_at": ctx.confirmed_at,
+                    "trace_id": ctx.trace_id,
+                },
+            )
+        )
+        if self.claim_result is not None:
+            return self.claim_result
+        return ToolResult(
+            tool="claim_voucher",
+            ok=True,
+            code="OK",
+            message="领取成功",
+            data={"voucherId": voucher_id, "status": "CLAIMED"},
+        )
+
+    async def seckill_voucher(
+        self, ctx: ToolContext, voucher_id: int, idempotency_key: str
+    ) -> ToolResult:
+        self.calls.append(
+            (
+                "seckill_voucher",
+                {
+                    "voucher_id": voucher_id,
+                    "idempotency_key": idempotency_key,
+                    "confirmed_at": ctx.confirmed_at,
+                    "trace_id": ctx.trace_id,
+                },
+            )
+        )
+        if self.seckill_result is not None:
+            return self.seckill_result
+        return ToolResult(
+            tool="seckill_voucher",
+            ok=True,
+            code="OK",
+            message="已进入排队",
+            data={"requestId": "r-seckill-001", "status": "QUEUED", "statusText": "排队中"},
+        )
+
+    async def get_order_result(self, ctx: ToolContext, request_id: str) -> ToolResult:
+        self.calls.append(("get_order_result", {"request_id": request_id}))
+        if self.order_result is not None:
+            return self.order_result
+        return ToolResult(
+            tool="get_order_result",
+            ok=True,
+            code="OK",
+            data={"requestId": request_id, "status": "CREATED", "statusText": "下单成功", "orderId": 9001},
+        )
+
+    async def update_preference(
+        self,
+        ctx: ToolContext,
+        tags: list[str],
+        evidence: str | None,
+        idempotency_key: str,
+    ) -> ToolResult:
+        self.calls.append(("update_preference", {"tags": tags, "evidence": evidence}))
+        if self.update_profile_result is not None:
+            return self.update_profile_result
+        return ToolResult(
+            tool="update_preference",
+            ok=True,
+            code="OK",
+            data={"userId": ctx.user_id, "tags": [{"tag": t, "weight": 1.0} for t in tags]},
         )
 
     async def aclose(self) -> None:

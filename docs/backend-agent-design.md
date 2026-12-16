@@ -1286,10 +1286,11 @@ data: {"messageId":"m-01","usage":{"input":2810,"output":436},"finishReason":"st
 | POST | `/v1/chat/resume` | 内网 token | 恢复被中断的图 |
 | POST | `/internal/rag/sync` | 内网 token | 增量索引/删除 |
 | POST | `/internal/rag/rebuild` | 内网 token | 全量重建 |
+| DELETE | `/internal/sessions/{userId}/{sessionId}/checkpoint` | 内网 token | M6：删除会话时同步清理 LangGraph checkpointer |
 | GET | `/internal/health` | 无 | Qdrant、Redis、模型连通性 |
 | GET | `/health` | 无 | BFF 探活用；返回 Java/Qdrant 依赖状态与 LLM 模式 |
 
-M4 实现：`/v1/chat/stream` 与 `/health` 已可用；`/v1/chat/resume` 返回 501，留到 M6。M5 实现：`/internal/rag/sync`、`/internal/rag/rebuild` 使用 HMAC + 服务令牌；新增 `GET /internal/rag/stats` 供运维与验收脚本读取点数、embedding/rerank 模式与最近同步结果。/health 与 /internal/health 只监听回环地址，供 Java BFF 和运维脚本调用。
+M4 实现：`/v1/chat/stream` 与 `/health` 已可用；`/v1/chat/resume` 返回 501，留到 M6。M5 实现：`/internal/rag/sync`、`/internal/rag/rebuild` 使用 HMAC + 服务令牌；新增 `GET /internal/rag/stats` 供运维与验收脚本读取点数、embedding/rerank 模式与最近同步结果。M6 实现：`/v1/chat/resume` 接入 LangGraph `Command(resume=...)` 流式恢复；新增 `DELETE /internal/sessions/{userId}/{sessionId}/checkpoint` 供删除会话同步清理内存/Redis checkpoint。/health 与 /internal/health 只监听回环地址，供 Java BFF 和运维脚本调用。
 
 Java 内部工具接口：
 
@@ -1308,7 +1309,7 @@ Java 内部工具接口：
 | POST | `/internal/agent/rag/docs/status` | `rag:sync` | 幂等 upsert |
 | GET | `/internal/agent/rag/status` | `rag:sync` | — |
 
-说明：M3 实现前七个接口；`PUT /profile` 属于 M6 画像写入，M3 只预留 scope 与错误码。M5 新增 RAG 取数与状态回写：取数供 Python 全量/增量拉取（支持 `docType`、`updatedAfter`、`page`、`size`），状态回写用于 `tb_rag_document`。索引任务使用 Java 签发的服务令牌（`sub=0`，scope 为 `tools:read + rag:sync`），不代表终端用户，因此不携带 `X-User-Id`。M5 同步链路：`CONTENT_CHANGED` → `ContentChangeConsumer` → `POST /internal/rag/sync`（HMAC）→ Python 回调上述接口 → 索引完成后回写状态。
+说明：M3 实现前七个接口；`PUT /profile` 在 M6-04 落地（`@RequireScope(tools:profile)` + `Idempotency-Key`），支持用户显式表达偏好写入与冲突处理。M5 新增 RAG 取数与状态回写：取数供 Python 全量/增量拉取（支持 `docType`、`updatedAfter`、`page`、`size`），状态回写用于 `tb_rag_document`。索引任务使用 Java 签发的服务令牌（`sub=0`，scope 为 `tools:read + rag:sync`），不代表终端用户，因此不携带 `X-User-Id`。M5 同步链路：`CONTENT_CHANGED` → `ContentChangeConsumer` → `POST /internal/rag/sync`（HMAC）→ Python 回调上述接口 → 索引完成后回写状态。M6 同步新增 BFF 侧 `GET/DELETE /agent/preferences`、`DELETE /agent/sessions/{id}`、`GET /agent/quota`、`POST /agent/feedback` 及管理端 `GET /admin/agent-audit/writes`、`/trace/{traceId}`、`POST /admin/agent/profile/decay`。
 
 写接口示例：
 

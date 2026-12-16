@@ -1,6 +1,8 @@
 package com.hmdp.config;
 
+import com.hmdp.agent.AgentActionException;
 import com.hmdp.agent.AgentForbiddenException;
+import com.hmdp.agent.AgentQuotaExceededException;
 import com.hmdp.agent.AgentRateLimitException;
 import com.hmdp.dto.Result;
 import com.hmdp.seckill.SeckillAccessDeniedException;
@@ -34,7 +36,23 @@ public class WebExceptionAdvice {
 
     @ExceptionHandler(AgentRateLimitException.class)
     public ResponseEntity<Result> handleAgentRateLimit(AgentRateLimitException e) {
-        return ResponseEntity.status(429).body(Result.fail(e.getMessage()));
+        return ResponseEntity.status(429)
+                .header("X-Error-Code", "RATE_LIMITED")
+                .body(Result.fail(e.getMessage()));
+    }
+
+    @ExceptionHandler(AgentQuotaExceededException.class)
+    public ResponseEntity<Result> handleAgentQuota(AgentQuotaExceededException e) {
+        return ResponseEntity.status(429)
+                .header("X-Error-Code", e.getCode())
+                .body(Result.fail(e.getMessage()));
+    }
+
+    @ExceptionHandler(AgentActionException.class)
+    public ResponseEntity<Result> handleAgentAction(AgentActionException e) {
+        return ResponseEntity.status(e.getHttpStatus())
+                .header("X-Error-Code", e.getCode())
+                .body(Result.fail(e.getMessage()));
     }
 
     @ExceptionHandler(com.hmdp.agent.AgentUnavailableException.class)

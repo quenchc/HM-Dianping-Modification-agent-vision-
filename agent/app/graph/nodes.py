@@ -1,14 +1,16 @@
-"""LangGraph 节点：防护、上下文、路由、规划、执行、反思、生成（M4-07..M4-12）。"""
+"""LangGraph 节点：防护、上下文、路由、规划、执行、写操作确认与恢复、反思、生成（M4 + M5 + M6）。"""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import re
+import uuid
 from typing import TYPE_CHECKING, Any
 
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableConfig
+from langgraph.types import interrupt
 
 from ..clients.java_client import ToolContext
 from ..clients.llm import LLMProvider, rule_plan, rule_route
@@ -21,6 +23,7 @@ from .prompts import (
     KNOWLEDGE_EMPTY_REPLY,
     ORDER_PENDING_REPLY,
     OUT_OF_SCOPE_REPLY,
+    WRITE_REJECTED_REPLY,
 )
 from .state import AgentState
 
@@ -31,9 +34,15 @@ _DISPLAY_NAMES = {
     "search_shops": "正在搜索附近店铺",
     "get_shop_detail": "正在查询店铺详情",
     "list_vouchers": "正在查询优惠券",
+    "get_order_result": "正在查询秒杀排队结果",
+    "get_profile": "正在读取个人偏好",
+    "update_preference": "正在保存个人偏好",
+    "claim_voucher": "正在领取优惠券",
+    "seckill_voucher": "正在提交秒杀请求",
 }
-_DIRECT_INTENTS = {Intent.OUT_OF_SCOPE, Intent.CHITCHAT, Intent.ORDER}
+_DIRECT_INTENTS = {Intent.OUT_OF_SCOPE, Intent.CHITCHAT}
 _SENTENCE = re.compile(r"(?<=[。！？])")
+_SPICY_KEYWORDS = ("火锅", "川菜", "湘菜", "串串", "麻辣", "香辣", "辣")
 
 
 class AgentNodes:
@@ -62,27 +71,29 @@ class AgentNodes:
                 errors.append(f"guard_input: injection={injection}")
         updates: dict[str, Any] = {}
         if blocked:
-            intent = IntentResult(intent=Intent.OUT_OF_SCOPE, slots=Slots(), confidence=1.0, reason=blocked)
-            updates.update({"intent": intent.model_dump(mode="json"), "slots": {}, "errors": errors})
+            intent = IntentResult(
+                intent=Intent.OUT_OF_SCOPE, slots=Slots(), confidence=1.0, reason=blocked
+            )
+            updates.update(
+                {"intent": intent.model_dump(mode="json"), "slots": {}, "errors": errors}
+            )
         elif errors:
             updates["errors"] = errors
         return updates
 
     async def load_context(self, state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+        """M6-04：只加载 Top 8 偏好标签，严禁传入原始对话与 PII。"""
         ctx = _tool_context(state, config)
-        profile = {}
+        profile: dict[str, Any] = {"tags": []}
         result = await self._registry.load_profile(ctx, limit=8)
         if result.ok and isinstance(result.data, dict):
-            profile = {
-                "tags": result.data.get("tags") or [],
-                "userId": result.data.get("userId"),
-            }
+            raw_tags = result.data.get("tags") or []
+            profile = {"tags": _sanitize_profile_tags(raw_tags)[:8]}
         return {"profile": profile}
 
     async def route_intent(self, state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         existing = state.get("intent") or {}
         if existing:
-            # guard_input 已判定越界，不再消耗模型调用
             return {}
 
         text = _last_user_text(state)
@@ -91,7 +102,6 @@ class AgentNodes:
         errors = list(state.get("errors") or [])
         llm_calls = _int(state, "llm_call_count")
 
-        # 规则快路径：高频意图直接命中，避免两次 LLM 往返把首字拖到 4-6 秒。
         fast = rule_route(text)
         if self._settings.fast_path_enabled and _rule_confident(fast):
             return {
@@ -127,9 +137,7 @@ class AgentNodes:
         else:
             text = OUT_OF_SCOPE_REPLY
         await _stream_text(config, text)
-        return {
-            "messages": [AIMessage(content=text)],
-        }
+        return {"messages": [AIMessage(content=text)]}
 
     async def retrieve_knowledge(self, state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         """KNOWLEDGE 意图：检索 → 重排 → 引用；检索失败降级为空结果而不是报错。"""
@@ -147,7 +155,7 @@ class AgentNodes:
                     self._rag.retrieve_for_chat(text, slots),
                     timeout=2.5,
                 )
-            except Exception as exc:  # noqa: BLE001 - 检索失败不能影响回答链路
+            except Exception as exc:  # noqa: BLE001
                 errors.append(f"retrieve_knowledge fallback: {exc.__class__.__name__}")
         if sources:
             await _emit(config, "sources", {"items": sources})
@@ -159,6 +167,178 @@ class AgentNodes:
             "errors": errors,
         }
 
+    async def prepare_write(self, state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+        """M6-05/06/07：查券并构造待确认摘要，不执行任何写操作。"""
+        intent = _intent(state)
+        slots = intent.slots
+        is_seckill = slots.action == "seckill" or intent.intent == Intent.ORDER
+        tool_name = "seckill_voucher" if is_seckill else "claim_voucher"
+        ctx = _tool_context(state, config)
+        sink = _sink(config)
+        errors = list(state.get("errors") or [])
+
+        args: dict[str, Any] = {}
+        if slots.voucher_id:
+            args["voucher_id"] = slots.voucher_id
+        elif slots.shop_id:
+            args["shop_id"] = slots.shop_id
+        else:
+            return {
+                "pending_action": None,
+                "tool_results": [
+                    ToolResult(
+                        tool=tool_name,
+                        ok=False,
+                        code="INVALID_ARGUMENT",
+                        message="请先指定要领取或秒杀的优惠券编号或店铺",
+                    ).model_dump(mode="json")
+                ],
+                "errors": errors,
+            }
+
+        if sink:
+            await sink.emit(
+                "tool_start",
+                {
+                    "tool": "list_vouchers",
+                    "displayName": "正在核对优惠券信息",
+                    "argsSummary": _summarize(args),
+                },
+            )
+        lookup = await self._registry.execute("list_vouchers", args, ctx)
+        if sink:
+            await sink.emit(
+                "tool_end",
+                {
+                    "tool": "list_vouchers",
+                    "ok": lookup.ok,
+                    "latencyMs": lookup.latency_ms,
+                    "errorCode": None if lookup.ok else lookup.code,
+                },
+            )
+
+        voucher = _pick_voucher(lookup, prefer_seckill=is_seckill)
+        if voucher is None:
+            return {
+                "pending_action": None,
+                "tool_results": [
+                    ToolResult(
+                        tool=tool_name,
+                        ok=False,
+                        code=lookup.code if not lookup.ok else "VOUCHER_NOT_FOUND",
+                        message=lookup.message if not lookup.ok else "未找到可操作的优惠券",
+                    ).model_dump(mode="json")
+                ],
+                "tool_call_count": _int(state, "tool_call_count") + 1,
+                "step_count": _int(state, "step_count") + 1,
+                "errors": errors,
+            }
+
+        # 根据券的实际类型纠偏：type=1 为秒杀券，type=0 为普通券
+        actual_seckill = voucher.get("type") == 1 or (voucher.get("type") is None and is_seckill)
+        tool_name = "seckill_voucher" if actual_seckill else "claim_voucher"
+        voucher_id = int(voucher.get("id") or slots.voucher_id or 0)
+        title = str(voucher.get("title") or f"优惠券 #{voucher_id}")
+        pay_val = voucher.get("payValue")
+        actual_val = voucher.get("actualValue")
+        action_id = f"act-{uuid.uuid4().hex[:12]}"
+        action_verb = "参与秒杀" if actual_seckill else "领取"
+        summary = f"确认{action_verb}「{title}」？"
+        pending = {
+            "actionId": action_id,
+            "tool": tool_name,
+            "voucherId": voucher_id,
+            "summary": summary,
+            "details": {
+                "voucherId": voucher_id,
+                "shopId": voucher.get("shopId"),
+                "title": title,
+                "subTitle": voucher.get("subTitle"),
+                "payValue": pay_val,
+                "actualValue": actual_val,
+                "stock": voucher.get("stock"),
+                "type": voucher.get("type"),
+                "consequence": (
+                    "秒杀将进入异步排队，结果自动刷新；每人限购一单"
+                    if actual_seckill
+                    else "领取后可在卡包查看，每人限领一张"
+                ),
+            },
+            "expiresIn": 120,
+        }
+        return {
+            "pending_action": pending,
+            "tool_call_count": _int(state, "tool_call_count") + 1,
+            "step_count": _int(state, "step_count") + 1,
+            "errors": errors,
+        }
+
+    async def confirm_write(self, state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+        """M6-07：写操作前通过 LangGraph interrupt() 暂停图，等待 /chat/resume 恢复。"""
+        pending = state.get("pending_action")
+        if not pending:
+            return {"write_approved": None}
+        decision = interrupt(pending)
+        if not isinstance(decision, dict):
+            return {"write_approved": False}
+        same_action = str(decision.get("actionId") or "") == str(pending.get("actionId") or "")
+        approved = bool(decision.get("approved")) and same_action
+        return {
+            "write_approved": approved,
+            "confirmed_at": decision.get("confirmedAt"),
+        }
+
+    async def execute_write(self, state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+        """M6-05/06/07：仅在用户确认通过后调用 Java 写接口（Idempotency-Key=actionId）。"""
+        pending = state.get("pending_action") or {}
+        action_id = str(pending.get("actionId") or "")
+        tool_name = str(pending.get("tool") or "")
+        voucher_id = int(pending.get("voucherId") or 0)
+        details = pending.get("details") or {}
+        sink = _sink(config)
+        ctx = _tool_context(state, config, confirmed_at=state.get("confirmed_at"))
+        errors = list(state.get("errors") or [])
+
+        args = {"voucher_id": voucher_id, "idempotency_key": action_id}
+        if sink:
+            await sink.emit(
+                "tool_start",
+                {
+                    "tool": tool_name,
+                    "displayName": _DISPLAY_NAMES.get(tool_name, tool_name),
+                    "argsSummary": _summarize({"voucherId": voucher_id, "actionId": action_id}),
+                },
+            )
+        result = await self._registry.execute_write(tool_name, args, ctx)
+        if sink:
+            await sink.emit(
+                "tool_end",
+                {
+                    "tool": tool_name,
+                    "ok": result.ok,
+                    "latencyMs": result.latency_ms,
+                    "errorCode": None if result.ok else result.code,
+                },
+            )
+            await _emit_write_card(sink, tool_name, result, details)
+        if not result.ok:
+            errors.append(f"{tool_name}: {result.code}")
+        return {
+            "pending_action": None,
+            "tool_results": [result.model_dump(mode="json")],
+            "tool_call_count": _int(state, "tool_call_count") + 1,
+            "step_count": _int(state, "step_count") + 1,
+            "errors": errors,
+        }
+
+    async def answer_rejected(self, state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+        await _stream_text(config, WRITE_REJECTED_REPLY)
+        return {
+            "pending_action": None,
+            "write_approved": False,
+            "messages": [AIMessage(content=WRITE_REJECTED_REPLY)],
+        }
+
     async def plan(self, state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         errors = list(state.get("errors") or [])
         if (
@@ -167,11 +347,7 @@ class AgentNodes:
             or _int(state, "tool_call_count") >= self._settings.graph_max_tool_calls
         ):
             errors.append("plan: budget exhausted")
-            return {
-                "plan": [],
-                "budget_exceeded": True,
-                "errors": errors,
-            }
+            return {"plan": [], "budget_exceeded": True, "errors": errors}
 
         text = _last_user_text(state)
         intent = _intent(state)
@@ -179,14 +355,9 @@ class AgentNodes:
         usage = TokenUsage()
         plan: PlanResult | None = None
 
-        # 规则快路径：明确的推荐/搜索/详情/券直接生成计划，LLM 只处理规则无法覆盖的长尾。
         if self._settings.fast_path_enabled and not retry:
             fast_plan = rule_plan(text, intent, retry=False)
-            fast_calls: list[dict[str, Any]] = []
-            for call in fast_plan.calls:
-                model, _ = self._registry.validate(call.name, call.arguments)
-                if model is not None:
-                    fast_calls.append({"name": call.name, "arguments": model.model_dump(mode="json")})
+            fast_calls = _validated_read_calls(self._registry, fast_plan)
             if fast_calls:
                 return {
                     "plan": fast_calls,
@@ -195,14 +366,9 @@ class AgentNodes:
                     "errors": errors,
                 }
 
-        # 重试是机械放宽条件，不再消耗一次 LLM：真实模型下这一步会把 20s 预算吃光。
         if retry:
             fallback = rule_plan(text, intent, retry=True)
-            calls: list[dict[str, Any]] = []
-            for call in fallback.calls:
-                model, _ = self._registry.validate(call.name, call.arguments)
-                if model is not None:
-                    calls.append({"name": call.name, "arguments": model.model_dump(mode="json")})
+            calls = _validated_read_calls(self._registry, fallback)
             return {
                 "plan": calls,
                 "need_replan": False,
@@ -212,7 +378,9 @@ class AgentNodes:
 
         try:
             plan = await asyncio.wait_for(
-                self._llm.plan(text, intent, self._registry.schemas(), usage, retry=retry),
+                self._llm.plan(
+                    text, intent, self._registry.schemas(include_writes=False), usage, retry=retry
+                ),
                 timeout=4.0,
             )
         except Exception as exc:  # noqa: BLE001
@@ -228,10 +396,7 @@ class AgentNodes:
                 calls.append({"name": call.name, "arguments": model.model_dump(mode="json")})
         if not calls:
             fallback = rule_plan(text, intent, retry=retry)
-            for call in fallback.calls:
-                model, _ = self._registry.validate(call.name, call.arguments)
-                if model is not None:
-                    calls.append({"name": call.name, "arguments": model.model_dump(mode="json")})
+            calls = _validated_read_calls(self._registry, fallback)
         return {
             "plan": calls,
             "need_replan": False,
@@ -253,6 +418,8 @@ class AgentNodes:
         calls = calls[:remaining]
         ctx = _tool_context(state, config)
         sink = _sink(config)
+        profile = state.get("profile") or {}
+        intent = _intent(state).intent
 
         async def run_one(call: dict[str, Any]) -> ToolResult:
             name = call["name"]
@@ -263,10 +430,13 @@ class AgentNodes:
                     {
                         "tool": name,
                         "displayName": _DISPLAY_NAMES.get(name, name),
-                        "argsSummary": _summarize(args=arguments),
+                        "argsSummary": _summarize(arguments),
                     },
                 )
             result = await self._registry.execute(name, arguments, ctx)
+            # M6-04：推荐意图下结合用户画像对店铺排序加权
+            if name == "search_shops" and result.ok and intent == Intent.RECOMMEND:
+                result = _apply_profile_ranking(result, profile)
             if sink:
                 await sink.emit(
                     "tool_end",
@@ -277,6 +447,7 @@ class AgentNodes:
                         "errorCode": None if result.ok else result.code,
                     },
                 )
+                await _emit_read_cards(sink, name, result)
             return result
 
         results = await asyncio.gather(*(run_one(call) for call in calls))
@@ -293,6 +464,10 @@ class AgentNodes:
     async def grade(self, state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         results = state.get("tool_results") or []
         sufficient = any(_has_data(result) for result in results)
+        # 查订单或写偏好不需要放宽重查
+        non_retry_tools = {"get_order_result", "update_preference", "get_profile"}
+        if any(result.get("tool") in non_retry_tools for result in results):
+            sufficient = True
         retry = _int(state, "grade_retry")
         budget_ok = (
             retry < 2
@@ -325,13 +500,8 @@ class AgentNodes:
 
         if _intent(state).intent == Intent.KNOWLEDGE and not docs:
             await _stream_text(config, KNOWLEDGE_EMPTY_REPLY)
-            return {
-                "messages": [AIMessage(content=KNOWLEDGE_EMPTY_REPLY)],
-                "errors": errors,
-            }
+            return {"messages": [AIMessage(content=KNOWLEDGE_EMPTY_REPLY)], "errors": errors}
 
-        # 先发一个由工具结果/检索结果 grounding 的短开场，用户立刻看到内容；
-        # LLM 只补充细节，避免首字被模型首 token 延迟拖到 2-6 秒。
         prefix = _knowledge_prefix(docs) or _grounded_prefix(results)
         answer = ""
         if prefix:
@@ -379,16 +549,205 @@ def route_after_guard(state: AgentState) -> str:
 
 
 def route_after_intent(state: AgentState) -> str:
-    intent = _intent(state).intent
+    parsed = _intent(state)
+    intent = parsed.intent
+    slots = parsed.slots
     if intent == Intent.KNOWLEDGE:
         return "retrieve_knowledge"
-    return "answer_direct" if intent in _DIRECT_INTENTS else "plan_tools"
+    if intent in _DIRECT_INTENTS:
+        return "answer_direct"
+    if (intent == Intent.COUPON and slots.action == "claim") or (
+        intent == Intent.ORDER and slots.action == "seckill"
+    ):
+        return "prepare_write"
+    if intent == Intent.ORDER and slots.action == "order_result" and slots.request_id:
+        return "plan_tools"
+    if intent == Intent.ORDER:
+        return "answer_direct"
+    return "plan_tools"
+
+
+def route_after_prepare_write(state: AgentState) -> str:
+    return "confirm_write" if state.get("pending_action") else "compose"
+
+
+def route_after_confirm(state: AgentState) -> str:
+    if state.get("write_approved") is True:
+        return "execute_write"
+    if state.get("write_approved") is False:
+        return "answer_rejected"
+    return "compose"
 
 
 def route_after_grade(state: AgentState) -> str:
     if state.get("need_replan") and not state.get("budget_exceeded"):
         return "plan_tools"
     return "compose"
+
+
+def _apply_profile_ranking(result: ToolResult, profile: dict[str, Any]) -> ToolResult:
+    """M6-04：按用户画像 Top 标签对推荐店铺重排；明确“不吃辣”降低辣类店铺权重。"""
+    tags = profile.get("tags") or []
+    if not tags or not isinstance(result.data, dict):
+        return result
+    items = result.data.get("items")
+    if not isinstance(items, list) or len(items) <= 1:
+        return result
+
+    no_spicy = any(
+        isinstance(t, dict) and str(t.get("tag") or "") == "不吃辣" for t in tags
+    )
+
+    def pref_score(item: dict[str, Any]) -> tuple[float, float]:
+        name = str(item.get("name") or "")
+        area = str(item.get("area") or "")
+        avg_price = item.get("avgPrice")
+        boost = 0.0
+        for entry in tags:
+            if not isinstance(entry, dict):
+                continue
+            tag = str(entry.get("tag") or "")
+            weight = float(entry.get("weight") or 0.0)
+            if not tag or tag == "不吃辣":
+                continue
+            if tag in name or tag in area:
+                boost += weight * 2.0
+            elif tag.startswith("人均") and isinstance(avg_price, (int, float)):
+                m = re.search(r"(\d+)", tag)
+                if m and avg_price <= int(m.group(1)):
+                    boost += weight * 0.5
+        if no_spicy and any(k in name for k in _SPICY_KEYWORDS):
+            boost -= 3.0
+        base_score = float(item.get("score") or 0.0)
+        return (boost, base_score)
+
+    ranked = sorted(items, key=pref_score, reverse=True)
+    return result.model_copy(update={"data": {**result.data, "items": ranked}})
+
+
+def _sanitize_profile_tags(raw_tags: list[Any]) -> list[dict[str, Any]]:
+    clean: list[dict[str, Any]] = []
+    for item in raw_tags:
+        if not isinstance(item, dict):
+            continue
+        tag = mask_pii(str(item.get("tag") or "")).strip()
+        if not tag or "****" in tag or len(tag) > 32:
+            continue
+        clean.append(
+            {
+                "tag": tag,
+                "weight": round(float(item.get("weight") or 0.0), 4),
+                "category": item.get("category"),
+                "source": item.get("source"),
+            }
+        )
+    return clean
+
+
+def _pick_voucher(lookup: ToolResult, *, prefer_seckill: bool) -> dict[str, Any] | None:
+    if not lookup.ok or not isinstance(lookup.data, dict):
+        return None
+    items = lookup.data.get("items") or []
+    if not isinstance(items, list) or not items:
+        return None
+    target_type = 1 if prefer_seckill else 0
+    for item in items:
+        if isinstance(item, dict) and item.get("type") == target_type:
+            return item
+    return items[0] if isinstance(items[0], dict) else None
+
+
+async def _emit_read_cards(sink: Any, name: str, result: ToolResult) -> None:
+    if not result.ok or not isinstance(result.data, dict):
+        return
+    if name == "search_shops" and result.data.get("items"):
+        await sink.emit(
+            "card",
+            {
+                "cardType": "shop_list",
+                "payload": {
+                    "items": result.data["items"][:5],
+                    "total": result.data.get("total", len(result.data["items"])),
+                },
+            },
+        )
+    elif name == "get_shop_detail" and result.data.get("id"):
+        await sink.emit(
+            "card",
+            {
+                "cardType": "shop_list",
+                "payload": {"items": [result.data], "total": 1},
+            },
+        )
+        vouchers = result.data.get("vouchers") or []
+        if vouchers:
+            await sink.emit(
+                "card",
+                {
+                    "cardType": "voucher_list",
+                    "payload": {"items": vouchers[:5], "total": len(vouchers)},
+                },
+            )
+    elif name == "list_vouchers" and result.data.get("items"):
+        await sink.emit(
+            "card",
+            {
+                "cardType": "voucher_list",
+                "payload": {
+                    "items": result.data["items"][:5],
+                    "total": result.data.get("total", len(result.data["items"])),
+                },
+            },
+        )
+    elif name == "get_order_result":
+        await sink.emit("card", {"cardType": "order_status", "payload": result.data})
+
+
+async def _emit_write_card(
+    sink: Any, tool_name: str, result: ToolResult, details: dict[str, Any]
+) -> None:
+    data = result.data if isinstance(result.data, dict) else {}
+    if tool_name == "claim_voucher":
+        await sink.emit(
+            "card",
+            {
+                "cardType": "voucher_result",
+                "payload": {
+                    "ok": result.ok,
+                    "code": result.code,
+                    "message": result.message,
+                    "voucherId": details.get("voucherId") or data.get("voucherId"),
+                    "title": details.get("title"),
+                    "status": data.get("status") or ("CLAIMED" if result.ok else result.code),
+                },
+            },
+        )
+    elif tool_name == "seckill_voucher":
+        await sink.emit(
+            "card",
+            {
+                "cardType": "order_status",
+                "payload": {
+                    "ok": result.ok,
+                    "code": result.code,
+                    "message": result.message,
+                    "voucherId": details.get("voucherId"),
+                    "title": details.get("title"),
+                    "requestId": data.get("requestId"),
+                    "status": data.get("status") or ("QUEUED" if result.ok else "FAILED"),
+                    "statusText": data.get("statusText") or result.message,
+                },
+            },
+        )
+
+
+def _validated_read_calls(registry: ToolRegistry, plan: PlanResult) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+    for call in plan.calls:
+        model, _ = registry.validate(call.name, call.arguments)
+        if model is not None:
+            calls.append({"name": call.name, "arguments": model.model_dump(mode="json")})
+    return calls
 
 
 def _intent(state: AgentState) -> IntentResult:
@@ -399,13 +758,19 @@ def _intent(state: AgentState) -> IntentResult:
 
 
 def _rule_confident(result: IntentResult) -> bool:
-    """规则命中了明确意图时直接使用；纯 SEARCH 且无任何槽位时交给 LLM。"""
     if result.intent != Intent.SEARCH:
         return True
     slots = result.slots
     return any(
         value is not None
-        for value in (slots.keyword, slots.type_id, slots.max_avg_price, slots.shop_id, slots.voucher_id)
+        for value in (
+            slots.keyword,
+            slots.type_id,
+            slots.max_avg_price,
+            slots.shop_id,
+            slots.voucher_id,
+            slots.request_id,
+        )
     )
 
 
@@ -432,15 +797,22 @@ def _last_user_text(state: AgentState) -> str:
     return ""
 
 
-def _tool_context(state: AgentState, config: RunnableConfig | None = None) -> ToolContext:
-    token = ""
-    if config:
-        token = str((config.get("configurable") or {}).get("delegation_token") or "")
+def _tool_context(
+    state: AgentState,
+    config: RunnableConfig | None = None,
+    *,
+    confirmed_at: str | None = None,
+) -> ToolContext:
+    cfg = (config.get("configurable") or {}) if config else {}
+    token = str(cfg.get("delegation_token") or "")
+    # 恢复写操作时优先使用当前 /chat/resume 请求的 trace_id，避免沿用挂起前的旧 trace_id
+    active_trace_id = str(cfg.get("trace_id") or state.get("trace_id") or "")
     return ToolContext(
         user_id=int(state.get("user_id") or 0),
         session_id=str(state.get("session_id") or ""),
-        trace_id=str(state.get("trace_id") or ""),
+        trace_id=active_trace_id,
         delegation_token=token,
+        confirmed_at=confirmed_at,
     )
 
 
@@ -481,17 +853,25 @@ def _has_data(result: dict[str, Any]) -> bool:
 
 def _grounded_prefix(results: list[dict[str, Any]]) -> str:
     for result in results:
-        if not result.get("ok"):
-            continue
+        tool = result.get("tool")
+        ok = bool(result.get("ok"))
         data = result.get("data")
-        if not isinstance(data, dict):
+        if tool == "claim_voucher":
+            return "优惠券已领取成功。" if ok else "这次领券没有成功。"
+        if tool == "seckill_voucher":
+            return "秒杀请求已进入排队。" if ok else "这次秒杀未能受理。"
+        if tool == "get_order_result":
+            return "已查到秒杀排队结果。" if ok else "没有查到该秒杀请求。"
+        if tool == "update_preference":
+            return "已更新你的个人偏好。" if ok else "暂时未能更新偏好。"
+        if not ok or not isinstance(data, dict):
             continue
-        if result.get("tool") == "search_shops" and data.get("items"):
+        if tool == "search_shops" and data.get("items"):
             total = data.get("total") or len(data["items"])
             return f"我按当前条件找到 {total} 家店。"
-        if result.get("tool") == "get_shop_detail":
+        if tool == "get_shop_detail":
             return f"{data.get('name') or '这家店'} 的信息如下。"
-        if result.get("tool") == "list_vouchers" and data.get("items"):
+        if tool == "list_vouchers" and data.get("items"):
             return f"查到 {len(data['items'])} 张券。"
     return "这次没查到明确结果。"
 
@@ -516,12 +896,24 @@ def _fallback_answer(
         lead = "其中提到：" if prefix else f"根据{title}："
         return f"{lead}{excerpt} [1]。"
     for result in results:
-        if not result.get("ok"):
-            continue
+        tool = result.get("tool")
+        ok = bool(result.get("ok"))
         data = result.get("data")
-        if not isinstance(data, dict):
+        msg = str(result.get("message") or "")
+        if tool == "claim_voucher":
+            return "可在卡包查看已领取的优惠券。" if ok else f"原因：{msg or result.get('code')}，可以看看其他可用券。"
+        if tool == "seckill_voucher":
+            req_id = data.get("requestId") if isinstance(data, dict) else ""
+            return (
+                f"请求单号 {req_id}，请稍候查看结果卡片。"
+                if ok
+                else f"原因：{msg or result.get('code')}，可以看看同店其他优惠。"
+            )
+        if tool == "get_order_result" and ok and isinstance(data, dict):
+            return f"当前状态：{data.get('statusText') or data.get('status')}。"
+        if not ok or not isinstance(data, dict):
             continue
-        if result.get("tool") == "search_shops" and data.get("items"):
+        if tool == "search_shops" and data.get("items"):
             items = data["items"][:3]
             parts = []
             for item in items:
@@ -530,11 +922,13 @@ def _fallback_answer(
                 price = item.get("avgPrice")
                 extras = [str(score)] if score is not None else []
                 extras.append(f"人均 {price} 元" if price is not None else "")
-                parts.append(name + ("（" + "，".join(filter(None, extras)) + "）" if extras else ""))
+                parts.append(
+                    name + ("（" + "，".join(filter(None, extras)) + "）" if extras else "")
+                )
             if prefix:
                 return "其中：" + "；".join(parts) + "。"
             return "找到这些符合条件的店：" + "；".join(parts) + "。"
-        if result.get("tool") == "get_shop_detail":
+        if tool == "get_shop_detail":
             if prefix:
                 return (
                     f"评分 {data.get('score', '未知')}，地址 {data.get('address', '未知')}，"
@@ -544,10 +938,8 @@ def _fallback_answer(
                 f"{data.get('name', '这家店')}，评分 {data.get('score', '未知')}，"
                 f"地址 {data.get('address', '未知')}，营业时间 {data.get('openHours', '未知')}。"
             )
-        if result.get("tool") == "list_vouchers" and data.get("items"):
+        if tool == "list_vouchers" and data.get("items"):
             titles = "；".join(str(item.get("title") or "优惠券") for item in data["items"][:3])
-            if prefix:
-                return f"可用券：{titles}。"
             return f"可用券：{titles}。"
     if prefix:
         return "可以补充位置或放宽预算，我再找一次。"

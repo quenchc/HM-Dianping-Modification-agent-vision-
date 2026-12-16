@@ -52,6 +52,9 @@ public class AgentBffService {
     @Value("${agent.chat-path:/v1/chat/stream}")
     private String chatPath;
 
+    @Value("${agent.resume-path:/v1/chat/resume}")
+    private String resumePath = "/v1/chat/resume";
+
     @Value("${agent.chat-timeout-seconds:300}")
     private long chatTimeoutSeconds;
 
@@ -100,23 +103,56 @@ public class AgentBffService {
     public Flux<AgentStreamEvent> streamChat(Long userId, String sessionId,
                                              DelegationTokenService.IssuedToken issued,
                                              String traceId, Object chatRequest) {
-        return doStream(userId, sessionId, issued.getToken(), traceId, chatRequest)
+        return doStream(chatPath, userId, sessionId, issued.getToken(), traceId, chatRequest)
                 .doFinally(signal -> revokeQuietly(issued));
     }
 
     /** 测试/内部复用：直接传入令牌字符串，不负责撤销。 */
     public Flux<AgentStreamEvent> streamChat(Long userId, String sessionId, String delegationToken,
                                              String traceId, Object chatRequest) {
-        return doStream(userId, sessionId, delegationToken, traceId, chatRequest);
+        return doStream(chatPath, userId, sessionId, delegationToken, traceId, chatRequest);
     }
 
-    private Flux<AgentStreamEvent> doStream(Long userId, String sessionId, String delegationToken,
-                                            String traceId, Object chatRequest) {
+    /** 恢复被 interrupt() 暂停的写操作图（M6-07）。 */
+    public Flux<AgentStreamEvent> streamResume(Long userId, String sessionId,
+                                               DelegationTokenService.IssuedToken issued,
+                                               String traceId, Object resumeRequest) {
+        String path = (resumePath == null || resumePath.isEmpty()) ? "/v1/chat/resume" : resumePath;
+        return doStream(path, userId, sessionId, issued.getToken(), traceId, resumeRequest)
+                .doFinally(signal -> revokeQuietly(issued));
+    }
+
+    /** 删除会话时同步清理 Python checkpointer 状态（M6-11）。 */
+    public boolean deleteCheckpoint(Long userId, String sessionId, String traceId) {
+        String path = "/internal/sessions/" + userId + "/" + sessionId + "/checkpoint";
+        String effectiveTraceId = traceId == null || traceId.isEmpty() ? TraceContext.currentTraceId() : traceId;
+        try {
+            Map<String, String> signatureHeaders = InternalHmacSigner.sign(internalToken, "DELETE", path, "");
+            webClient.delete()
+                    .uri(path)
+                    .header("X-Trace-Id", effectiveTraceId)
+                    .header("X-Session-Id", sessionId == null ? "" : sessionId)
+                    .header("X-User-Id", String.valueOf(userId))
+                    .headers(headers -> signatureHeaders.forEach(headers::set))
+                    .retrieve()
+                    .toBodilessEntity()
+                    .timeout(Duration.ofSeconds(3))
+                    .block();
+            return true;
+        } catch (Exception e) {
+            log.warn("清理 Python checkpoint 失败 userId={} sessionId={} error={}",
+                    userId, sessionId, e.getMessage());
+            return false;
+        }
+    }
+
+    private Flux<AgentStreamEvent> doStream(String targetPath, Long userId, String sessionId,
+                                            String delegationToken, String traceId, Object requestBody) {
         String body;
         Map<String, String> signatureHeaders;
         try {
-            body = objectMapper.writeValueAsString(chatRequest);
-            signatureHeaders = InternalHmacSigner.sign(internalToken, "POST", chatPath, body);
+            body = objectMapper.writeValueAsString(requestBody);
+            signatureHeaders = InternalHmacSigner.sign(internalToken, "POST", targetPath, body);
         } catch (AgentCallException e) {
             return Flux.error(e);
         } catch (Exception e) {
@@ -126,7 +162,7 @@ public class AgentBffService {
 
         String effectiveTraceId = traceId == null || traceId.isEmpty() ? TraceContext.currentTraceId() : traceId;
         return webClient.post()
-                .uri(chatPath)
+                .uri(targetPath)
                 .contentType(MediaType.APPLICATION_JSON)
                 .accept(MediaType.TEXT_EVENT_STREAM)
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + delegationToken)

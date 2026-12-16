@@ -111,8 +111,8 @@ if (-not ($confText -match [regex]::Escape($Marker))) {
     Write-Host "   已备份 nginx.conf -> $backup"
 
     $snippet = @'
-    # M4 Agent SSE：关闭缓冲（由 scripts/apply-m4-nginx.ps1 插入）
-    location = /api/agent/chat {
+    # M4/M6 Agent SSE：关闭缓冲（覆盖 /api/agent/chat 与 /api/agent/chat/resume）
+    location ^~ /api/agent/chat {
         rewrite ^/api/(.*)$ /$1 break;
         proxy_pass http://127.0.0.1:8081;
 

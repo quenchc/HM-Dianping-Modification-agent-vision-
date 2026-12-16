@@ -10,7 +10,7 @@
 ![Python](https://img.shields.io/badge/Python-3.11%2B%20%7C%20FastAPI%20%2B%20LangGraph-blue)
 ![RocketMQ](https://img.shields.io/badge/RocketMQ-5.3.1-red)
 ![Qdrant](https://img.shields.io/badge/Qdrant-1.12.4-purple)
-![Progress](https://img.shields.io/badge/Progress-M0--M5%20Done%20(6%2F9%20Milestones)-brightgreen)
+![Progress](https://img.shields.io/badge/Progress-M0--M6%20Done%20(7%2F9%20Milestones)-brightgreen)
 
 ---
 
@@ -30,21 +30,21 @@
 
 ## 📍 项目当前进度（持续更新）
 
-> **最新更新**：`2026-12-16` ｜ **当前阶段**：**M0–M5 已全部完成并通过真机门禁验收，即将开启 M6（记忆与写操作）**
+> **最新更新**：`2026-12-16` ｜ **当前阶段**：**M0–M6 已全部完成并通过真机门禁验收（含 M1 G1-B 五类业务事件闭环签字），即将开启 M7（加固与验证）**
 >
-> **总体进度**：计划总计 **93** 项任务（9 个里程碑 M0–M8），已完成勾选 **65 / 93（69.9%）**，另有 **4 项（4.3%）** 为 M1 已落代码且集成测试 5/5 通过、待随 M6 完成五类业务事件闭环的跨模块项；**前 6 个里程碑（M0–M5）主体已全部落地**。
+> **总体进度**：计划总计 **93** 项任务（9 个里程碑 M0–M8），已完成真机门禁勾选 **80 / 93（86.0%）**，前 7 个里程碑（M0–M6）已全部闭环并通过真机证据签字。
 >
 > 📌 **进度公开承诺**：后续每完成一个里程碑（M6 / M7 / M8）或重要节点，都将同步更新本 README 的进度看板与底部更新日志。
 
 | 里程碑 | 名称 | 状态 | 任务数 | Gate 门禁与实测证据 | 文档与报告 |
 | :--- | :--- | :---: | :---: | :--- | :--- |
 | **M0** | 环境与工程基线 | ✅ 已完成 | 10/10 | **G0 通过**：一键启动、配置/密钥外部化、全链路 `traceId`；`verify-m0.ps1` **11/11 PASS** | [报告](docs/M0-execution-report.md) · [决策](docs/decisions/M0-decisions.md) |
-| **M1** | 消息基础设施 | 🔄 代码与 IT 完成<br>（G1-B 随 M6 收尾） | 5☑ / 4◐ | 统一信封、三态发送、消费幂等、Outbox、死信重放；真机 `MqReliabilityIT` **5/5 通过**；G1-B 五类业务事件已闭环 3 类 | [报告](docs/M1-execution-report.md) · [决策](docs/decisions/M1-decisions.md) · [IT日志](docs/evidence/m1-it-20261123-115424.log) |
+| **M1** | 消息基础设施 | ✅ 已完成 | 9/9 | **G1-A & G1-B 通过**：统一信封、三态发送、消费幂等、Outbox、死信重放；真机 `MqReliabilityIT` **5/5**；五类业务事件全部完成真机实收实发闭环 | [报告](docs/M1-execution-report.md) · [决策](docs/decisions/M1-decisions.md) · [IT日志](docs/evidence/m1-it-20261123-115424.log) |
 | **M2** | 秒杀异步化 | ✅ 已完成 | 13/13 | **G2 证据齐全**：2,000 并发 **100/100 落单零超卖**、三方一致、重复点击/延迟取消/故障注入/对账/前端 202 轮询全部实测通过 | [报告](docs/M2-execution-report.md) · [决策](docs/decisions/M2-decisions.md) · [证据汇总](docs/evidence/m2-summary.md) |
 | **M3** | 信任边界与工具 API | ✅ 已完成 | 8/8 | **G3 通过**：委托令牌、越权 401/403 矩阵、5 读 2 写内部接口、幂等与审计；`verify-m3.ps1` **31/31 PASS** | [报告](docs/M3-execution-report.md) · [决策](docs/decisions/M3-decisions.md) · [证据汇总](docs/evidence/m3-summary.md) |
 | **M4** | Agent 基础服务 | ✅ 已完成 | 16/16 | **G4 通过**：Mock & DeepSeek 真机均 **17/17 PASS**；20 题回归 **20/20**，工具成功率 **1.0**，首字 P95 **492ms*** | [报告](docs/M4-execution-report.md) · [决策](docs/decisions/M4-decisions.md) · [证据汇总](docs/evidence/m4-summary.md) |
 | **M5** | RAG 检索与引用 | ✅ 已完成 | 13/13 | **G5 通过（链路）**：`verify-m5.ps1` **28/28 PASS**；30s 内容变更同步、别名重建回滚；mock 评测 Recall@5 **0.9792** / P95 **15.28ms*** | [报告](docs/M5-execution-report.md) · [决策](docs/decisions/M5-decisions.md) · [证据汇总](docs/evidence/m5-summary.md) |
-| **M6** | 记忆与写操作 | ⬜ 下一步 | 0/11 | 用户行为画像与衰减、领券/秒杀写工具、LangGraph `interrupt()` 人工确认与 `/resume`、配额限流、完整卡片聊天页、隐私清理 | 详见 [project-plan.md](docs/project-plan.md) §8 |
+| **M6** | 记忆与写操作 | ✅ 已完成 | 11/11 | **G6 & G1-B 通过**：真机 `verify-m6.ps1`（真实 DeepSeek `llm=real`）**27/27 PASS**；行为画像消费与 30 天衰减、领券/秒杀 `interrupt()` 确认流（403/409/410/拒绝）、`traceId` 全链写审计、配额限流 429 与 fail-closed、5 卡片聊天页、隐私清理；Java **138** / Python **96** | [报告](docs/M6-execution-report.md) · [决策](docs/decisions/M6-decisions.md) · [证据汇总](docs/evidence/m6-summary.md) |
 | **M7** | 加固与验证 | ⬜ 规划中 | 0/8 | 单测/集成/契约测试补全、秒杀/SSE/RAG 混合压测与调优、F1–F10 故障注入演练、安全自查、可观测性看板 | 详见 [project-plan.md](docs/project-plan.md) §9 |
 | **M8** | 交付材料 | ⬜ 规划中 | 0/5 | 5 分钟稳定演示脚本、架构讲解稿、32+ 题面试问答手册、干净环境重建指南、已知边界清单 | 详见 [project-plan.md](docs/project-plan.md) §10 |
 
@@ -125,56 +125,63 @@ flowchart LR
   - **落单层**：`SeckillOrderConsumer` 继承统一消费基座，在同一数据库事务中完成 `tb_message_consume_log` 幂等插入 + MySQL 库存扣减 + 唯一约束落单，提交后发送 5 分钟延迟消息 `ORDER_TIMEOUT_CHECK`。
   - **兜底与对账**：超时消费者 CAS 取消并单次回补库存；原定时扫描降级为加锁兜底；对账服务每 10 分钟比对 Redis / MySQL / 有效订单，只自动修复安全方向（如 `REDIS_LOW`），超卖类异常只告警留痕 `tb_reconcile_log`。
 
-#### 2. Agent 状态机与混合 RAG 管道（M3 + M4 + M5）
-- **信任边界**：Java BFF 校验用户 JWT 与会话归属，签发 5 分钟有效期、绑定 `userId` 与 `scope`（`tools:read` / `tools:write` / `rag:sync`）的短期委托令牌交给 Python；Python 回调 `/internal/agent/**` 时逐层校验 `aud/iss/exp/jti/scope/sub`。
+#### 2. Agent 状态机、混合 RAG 与写操作确认（M3 + M4 + M5 + M6）
+- **信任边界**：Java BFF 校验用户 JWT 与会话归属，`/agent/chat` 仅签发 `tools:read + tools:profile` 委托令牌（绝不签发 `tools:write`）；仅在 `/agent/chat/resume` 校验 `actionId` 归属、120s 有效期与单次消费且 `approved=true` 后才签发 `tools:write`，密码学层面保证未确认的写操作不可执行。
 - **LangGraph 主图**：
   ```text
-  guard_input → load_context → route_intent
+  guard_input → load_context（Top 8 画像）→ route_intent
      ├─ 闲聊 / 越界 ─────────────→ answer_direct → END
      ├─ 知识问答（评价/菜品/规则）─→ retrieve_knowledge → compose（带 [n] 引用）→ END
-     └─ 找店 / 详情 / 查券 ───────→ plan → execute_tools → grade（最多重试2次/8步/6工具/20s硬预算）→ compose → END
+     ├─ 写操作（领券 / 秒杀）─────→ prepare_write → confirm_write(interrupt)
+     │                               ├─ approved=true  → execute_write（Idempotency-Key=actionId）→ compose → END
+     │                               └─ approved=false → answer_rejected → END
+     └─ 找店 / 详情 / 查券 / 查单 ─→ plan → execute_tools（画像重排 + 结构化卡片）→ grade（最多重试2次/8步/6工具/20s硬预算）→ compose → END
   ```
 - **混合 RAG 索引与同步**：
   - 店铺 / 博客 / 评论聚合 / FAQ 四类规范化文档由 Java 内部批量取数接口提供；
   - 索引采用 **1024 维稠密向量（`text-embedding-v3`）+ 稀疏向量（jieba 分词 + BM25）** 双路召回（各 Top 40）→ **RRF 融合 Top 20** → **`gte-rerank` 精排 Top 6** + 最低相关度阈值防越界编造；Qdrant 故障自动回退本地关键词索引；
   - 业务侧修改店铺/发布博客发布 `CONTENT_CHANGED` 事件，Java 消费者触发 Python 增量索引（30 秒内可见）；支持新建时间戳集合 + 校验 + Qdrant 别名原子切换的**零停机全量重建与秒级回滚**。
+- **行为画像、配额限流与隐私清理（M6）**：
+  - 店铺浏览 / 博客点赞 / 收藏 / 领券 / 下单异步发布 `USER_BEHAVIOR`，`BehaviorConsumer` 同事务幂等消费更新 `tb_user_preference` 并刷新商铺热度 ZSet；每日 30 天半衰期衰减、显式偏好压制弱行为冲突、Top 8 + Redis 5 分钟缓存；
+  - `AgentQuotaService` 强制 20 条/分钟、200k token/日、单会话并发 1，写操作对 Redis 故障按 **fail-closed（503）** 拒绝；`AuditConsumer` 消费 `AGENT_AUDIT` 归档写操作审计（90 天保留），支持按 `traceId` 全链还原；删除会话同步清理 Python LangGraph checkpointer。
 
 ---
 
 ## 📦 仓库结构与已包含资料
 
-本仓库完整包含**原黑马点评 Java 全部业务代码（认证、商铺、优惠券、秒杀、博客、UV/DAU 统计）**以及 **M0–M5 全部改造代码、数据库脚本、Agent 服务、压测/验收脚本与文档证据**：
+本仓库完整包含**原黑马点评 Java 全部业务代码（认证、商铺、优惠券、秒杀、博客、UV/DAU 统计）**以及 **M0–M6 全部改造代码、数据库脚本、Agent 服务、压测/验收脚本与文档证据**：
 
 ```text
 .
-├── src/                                  # Java Spring Boot 后端（含原业务 + M0–M5，主代码 217 文件 / 测试 36 文件）
+├── src/                                  # Java Spring Boot 后端（含原业务 + M0–M6，主代码 237 文件 / 测试 40 文件）
 │   ├── main/java/com/hmdp/
 │   │   ├── controller / service / mapper / entity / dto / utils   # 原黑马点评完整业务 + 改造
-│   │   ├── mq/                           # M1: 统一信封、三态生产者、消费基座、Outbox、死信重放、指标
+│   │   ├── mq/                           # M1/M6: 统一信封、三态生产者、消费基座、Outbox、死信重放、五类业务消费者
 │   │   ├── seckill/                      # M2: 预扣、订单/超时消费者、发送核查、对账、结果查询与 SSE
-│   │   ├── internal/                     # M3/M5: 委托令牌、鉴权拦截、内部工具 API、RAG 取数与同步、审计
-│   │   └── agent/                        # M3/M4: BFF 转发客户端、HMAC 签名、对话 SSE、会话存储
+│   │   ├── internal/                     # M3/M5/M6: 委托令牌、鉴权拦截、内部工具 API、RAG 取数与同步、写审计与保留任务
+│   │   ├── profile/                      # M6: 五类行为事件发布、用户画像归一化/缓存/冲突排序与 30 天衰减任务
+│   │   └── agent/                        # M3/M4/M6: BFF 转发客户端、HMAC 签名、对话/恢复 SSE、配额限流、确认态与隐私清理
 │   └── main/resources/
 │       ├── db/hmdp.sql                   # 原黑马点评基础建表与初始化数据 SQL
-│       ├── db/migration/V1__*.sql..V8__*.sql  # M1–M5 增量版本化迁移脚本（启动自动幂等执行）
+│       ├── db/migration/V1__*.sql..V9__*.sql  # M1–M6 增量版本化迁移脚本（启动自动幂等执行）
 │       └── lua/                          # 5 个 Redis Lua 原子脚本（秒杀预扣/补偿、限流、点赞、热度）
-├── agent/                                # Python Agent 服务（主代码 37 文件 / 测试 20 文件）
-│   ├── app/                              # FastAPI 入口、LangGraph 图、工具注册表、RAG 管道、HMAC 鉴权
+├── agent/                                # Python Agent 服务（主代码 37 文件 / 测试 21 文件）
+│   ├── app/                              # FastAPI 入口、LangGraph 状态机（含 interrupt/resume）、工具注册表、RAG 管道、HMAC 鉴权
 │   ├── evals/                            # M5: 48 篇合成语料 + 60 题黄金评测集
 │   ├── scripts/                          # RAG 评测与测试语料生成脚本
-│   └── tests/                            # 88 项 pytest 单测套件
-├── frontend/                             # H5 前端改造页面副本（shop-detail.html、chat.html）与部署说明
+│   └── tests/                            # 96 项 pytest 单测套件
+├── frontend/                             # H5 前端改造页面副本（shop-detail.html、完整 5 卡片 chat.html）与部署说明
 ├── infra/                                # Nginx 反代/SSE/TraceId 配置、RocketMQ broker.conf
 ├── config/hmdp.env.example               # 环境变量配置模板（无明文密钥）
 ├── docker-compose.infra.yml              # RocketMQ 5.3.1 (remoting) + Qdrant 1.12.4 一键编排
 ├── loadtest/                             # k6 秒杀压测脚本、重复点击脚本、M4 20 题回归题集
-├── scripts/                              # 23 个启停、初始化、M0–M5 自动化验收与 RAG 重建/回滚脚本
-├── start-hmdp.ps1                        # Windows 本地一键编译与依赖顺序启动脚本
-└── docs/                                 # 全套设计文档、项目计划、M0–M5 执行报告、ADR 决策与真机证据
+├── scripts/                              # 24 个启停、初始化、M0–M6 自动化验收与 RAG 重建/回滚脚本
+├── start-hmdp.ps1                        # Windows 本地一键编译与依赖顺序启动脚本（含 WinNAT 端口检测）
+└── docs/                                 # 全套设计文档、项目计划、M0–M6 执行报告、ADR 决策与真机证据
     ├── backend-agent-design.md           # 详细系统架构设计文档（含 32 道高频面试题思路）
     ├── project-plan.md                   # M0–M8 93 项任务拆解、Gate 门禁与实时进度表
-    ├── M0–M5-execution-report.md         # 各里程碑执行报告与踩坑复盘
-    ├── decisions/M0–M5-decisions.md      # 各阶段关键架构决策记录（ADR）
+    ├── M0–M6-execution-report.md         # 各里程碑执行报告与踩坑复盘
+    ├── decisions/M0–M6-decisions.md      # 各阶段关键架构决策记录（ADR）
     └── evidence/                         # 真机压测、验收日志与评测报告证据归档
 ```
 
@@ -218,14 +225,14 @@ curl http://127.0.0.1:8081/actuator/health
 curl http://127.0.0.1:8090/health
 curl http://127.0.0.1:6333/collections
 
-# 运行 Java 单元测试（126 项）
+# 运行 Java 单元测试（138 项）
 mvn test
 
-# 运行 Python 单元测试（88 项）
+# 运行 Python 单元测试（96 项）
 cd agent; pytest -q
 
-# 运行各阶段自动化验收脚本（示例：M5 RAG 全链路验收）
-powershell -ExecutionPolicy Bypass -File .\scripts\verify-m5.ps1
+# 运行各阶段自动化验收脚本（示例：M6 记忆与写操作全链路验收）
+powershell -ExecutionPolicy Bypass -File .\scripts\verify-m6.ps1
 ```
 
 ---
@@ -234,12 +241,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\verify-m5.ps1
 
 1. **先看全局**：[docs/backend-agent-design.md](docs/backend-agent-design.md) — 围绕“为什么这样设计、哪里会坏、坏了怎么办”展开，每章附面试口述提纲。
 2. **再看拆解**：[docs/project-plan.md](docs/project-plan.md) — 查看 93 项任务的依赖图、关键路径与 Gate 验收标准。
-3. **对照复盘**：阅读 `docs/M0-execution-report.md` 至 `docs/M5-execution-report.md` 以及 `docs/decisions/`，重点看真机踩坑（如令牌桶时间戳 bug、`updateById` 覆盖 `ON UPDATE`、代理劫持回环、JDK 25 注解处理等）与取舍权衡。
+3. **对照复盘**：阅读 `docs/M0-execution-report.md` 至 `docs/M6-execution-report.md` 以及 `docs/decisions/`，重点看真机踩坑（如令牌桶时间戳 bug、`updateById` 覆盖 `ON UPDATE`、代理劫持回环、JDK 25 注解处理、LangGraph `interrupt()` 恢复 `traceId` 漂移与 WinNAT 端口保留等）与取舍权衡。
 
 ---
 
 ## 📝 更新日志（Changelog）
 
+- **2026-12-16（M6 完成 · G6 & G1-B 通过）**：完成 M6-01 ~ M6-11 与 M1 G1-B 收尾（行为画像 `BehaviorConsumer` 与 30 天衰减、领券/秒杀写工具、LangGraph `interrupt()` + `/agent/chat/resume` 双重确认防线、配额限流与写操作 fail-closed、`AuditConsumer` 与 90 天写审计、完整 5 卡片聊天页与隐私清理）；真机 `verify-m6.ps1`（真实 DeepSeek + RocketMQ）**27/27 PASS**，Java **138** / Python **96** 单测全过。
 - **2026-12-16**：上线 GitHub 仓库首页说明与实时进度看板，归档 M0–M5 全量源码、文档与证据。
 - **2026-12-09（M5 完成 · `c330b3d`）**：完成 RAG 混合检索（Qdrant dense+sparse RRF + 重排 + `[n]` 引用）、`CONTENT_CHANGED` 30s 增量同步、零停机别名重建/回滚与 60 题评测集；真机 `verify-m5.ps1` 28/28 PASS，G5 链路门禁通过。
 - **2026-11-24（M4 完成 · `bbefcf7`）**：完成 Python Agent 服务、LangGraph 状态机、Mock/DeepSeek 双模式、3 个只读工具、Java BFF SSE 与最小聊天页；20 题回归 20/20，G4 通过。
@@ -247,4 +255,4 @@ powershell -ExecutionPolicy Bypass -File .\scripts\verify-m5.ps1
 - **2026-11-11（M0 完成 · `42d81d5`）**：完成工程基线、Docker Compose 基础设施、配置/密钥外部化与全链路 `traceId`（G0 11/11 PASS）。
 - **Baseline（`23c96da` / `4379075`）**：原黑马点评（城觅）Java 业务基线与五大能力完善。
 
-> ⏭️ **下一阶段计划**：**M6（记忆与写操作）** — 用户行为画像消费与衰减、领券/秒杀写工具、LangGraph `interrupt()` 人工确认与 `/agent/chat/resume`、用户配额限流与完整卡片聊天页。
+> ⏭️ **下一阶段计划**：**M7（加固与验证）** — 单测/集成/契约测试补全、秒杀/SSE/RAG 混合压测与调优、F1–F10 故障注入演练、安全自查与可观测性看板。

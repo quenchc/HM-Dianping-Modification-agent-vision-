@@ -24,6 +24,12 @@ public class ProfileResponse {
     public static class Tag {
         private String tag;
         private Double weight;
+        private String category;
+        private String source;
+
+        public Tag(String tag, Double weight) {
+            this(tag, weight, null, null);
+        }
     }
 
     public static double weight(BigDecimal value) {

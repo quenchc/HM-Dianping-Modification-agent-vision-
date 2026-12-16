@@ -6,6 +6,8 @@ import com.hmdp.internal.api.InternalApiException;
 import com.hmdp.internal.api.InternalErrorCode;
 import com.hmdp.internal.dto.WriteResult;
 import com.hmdp.mapper.UserVoucherMapper;
+import com.hmdp.profile.UserBehaviorPublisher;
+import com.hmdp.seckill.AfterCommit;
 import com.hmdp.service.IVoucherService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DuplicateKeyException;
@@ -32,6 +34,9 @@ public class VoucherClaimService {
     @Resource
     private UserVoucherMapper userVoucherMapper;
 
+    @Resource
+    private UserBehaviorPublisher userBehaviorPublisher;
+
     @Transactional
     public WriteResult claim(Long userId, Long voucherId) {
         if (userId == null || voucherId == null) {
@@ -57,6 +62,9 @@ public class VoucherClaimService {
             // 唯一键 user_id + voucher_id 是最终防线；并发下也只会有一条
             log.info("重复领取 userId={} voucherId={}", userId, voucherId);
             throw new InternalApiException(InternalErrorCode.VOUCHER_ALREADY_CLAIMED, "该券已领取");
+        }
+        if (userBehaviorPublisher != null) {
+            AfterCommit.run(() -> userBehaviorPublisher.voucherClaimed(userId, voucher));
         }
         return WriteResult.claim(voucherId, "CLAIMED", "领取成功");
     }

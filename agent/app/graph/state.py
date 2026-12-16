@@ -24,6 +24,8 @@ class AgentState(TypedDict, total=False):
     retrieved_context: str
     citations: list[dict[str, Any]]
     pending_action: dict[str, Any] | None
+    write_approved: bool | None
+    confirmed_at: str | None
     step_count: int
     tool_call_count: int
     llm_call_count: int
@@ -57,6 +59,8 @@ def initial_state(
         retrieved_context="",
         citations=[],
         pending_action=None,
+        write_approved=None,
+        confirmed_at=None,
         step_count=0,
         tool_call_count=0,
         llm_call_count=0,

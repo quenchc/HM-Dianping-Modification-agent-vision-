@@ -6,21 +6,26 @@ import com.hmdp.agent.bff.AgentBffService;
 import com.hmdp.agent.bff.AgentCallException;
 import com.hmdp.agent.bff.AgentStreamEvent;
 import com.hmdp.agent.dto.AgentChatRequest;
+import com.hmdp.agent.dto.AgentFeedbackRequest;
 import com.hmdp.agent.dto.AgentMessageVO;
 import com.hmdp.agent.dto.AgentPythonChatRequest;
+import com.hmdp.agent.dto.AgentPythonResumeRequest;
+import com.hmdp.agent.dto.AgentResumeRequest;
 import com.hmdp.agent.dto.AgentSessionVO;
 import com.hmdp.dto.Result;
 import com.hmdp.dto.UserDTO;
 import com.hmdp.entity.AgentSession;
+import com.hmdp.entity.UserPreference;
+import com.hmdp.internal.audit.AgentAuditService;
 import com.hmdp.internal.auth.DelegationTokenService;
 import com.hmdp.mq.event.Ulid;
 import com.hmdp.mq.support.TraceContext;
+import com.hmdp.profile.UserPreferenceService;
 import com.hmdp.utils.UserHolder;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
-import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -30,10 +35,15 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import reactor.core.Disposable;
+import reactor.core.publisher.Flux;
 
 import javax.annotation.Resource;
 import javax.validation.Valid;
 import java.io.IOException;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -45,17 +55,18 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 /**
- * Agent BFF 对话接口（M4-13/14）。
+ * Agent BFF 对话、确认恢复、配额与隐私接口（M4-13/14 + M6-07/08/10/11）。
  *
- * 职责：JWT 用户上下文、会话归属、用户级限流、委托令牌签发、SSE 原样转发、
- * 结束后落库。不解析模型内容，不改写 Python 事件。
+ * 信任边界：
+ * - /agent/chat 只签发 tools:read + tools:profile，绝不签发 tools:write；
+ * - /agent/chat/resume 经 PendingActionService 校验归属、单次有效与有效期后，
+ *   仅在 approved=true 时签发 tools:write，保证“未确认的写操作在密码学层面也无法执行”。
  */
 @Slf4j
 @RestController
 @RequestMapping("/agent")
 public class AgentChatController {
 
-    private static final int RATE_LIMIT_PER_MINUTE = 20;
     private static final long SSE_TIMEOUT_MS = 5 * 60 * 1000L;
     private static final long DEDUPE_TTL_SECONDS = 300L;
 
@@ -67,6 +78,18 @@ public class AgentChatController {
 
     @Resource
     private DelegationTokenService delegationTokenService;
+
+    @Resource
+    private AgentQuotaService quotaService;
+
+    @Resource
+    private PendingActionService pendingActionService;
+
+    @Resource
+    private UserPreferenceService userPreferenceService;
+
+    @Resource
+    private AgentAuditService agentAuditService;
 
     @Resource
     private StringRedisTemplate stringRedisTemplate;
@@ -81,7 +104,7 @@ public class AgentChatController {
     public SseEmitter chat(@Valid @RequestBody AgentChatRequest body) throws IOException {
         UserDTO user = requireUser();
         Long userId = user.getId();
-        enforceRateLimit(userId);
+        quotaService.checkRateAndQuota(userId, false);
         if (!agentBffService.isHealthy()) {
             throw new AgentUnavailableException("Agent 服务不可用，请稍后重试");
         }
@@ -100,98 +123,84 @@ public class AgentChatController {
             return emitter;
         }
 
-        sessionService.saveMessage(sessionId, userId, "user", body.getMessage(), null, null, null);
-        DelegationTokenService.IssuedToken issued = delegationTokenService.issue(
-                userId, sessionId, Collections.singletonList(DelegationTokenService.SCOPE_READ));
+        String lockToken = quotaService.acquireSessionLock(sessionId, false);
+        try {
+            sessionService.saveMessage(sessionId, userId, "user", body.getMessage(), null, null, null);
+            DelegationTokenService.IssuedToken issued = delegationTokenService.issue(
+                    userId, sessionId,
+                    Arrays.asList(DelegationTokenService.SCOPE_READ, DelegationTokenService.SCOPE_PROFILE));
 
-        AgentPythonChatRequest request = new AgentPythonChatRequest();
-        request.setUserId(userId);
-        request.setSessionId(sessionId);
-        request.setMessage(body.getMessage());
-        request.setTraceId(traceId);
-        request.setLocation(body.getLocation());
-        request.setClientMessageId(body.getClientMessageId());
-        request.setDelegationToken(issued.getToken());
+            AgentPythonChatRequest request = new AgentPythonChatRequest();
+            request.setUserId(userId);
+            request.setSessionId(sessionId);
+            request.setMessage(body.getMessage());
+            request.setTraceId(traceId);
+            request.setLocation(body.getLocation());
+            request.setClientMessageId(body.getClientMessageId());
+            request.setDelegationToken(issued.getToken());
 
-        sendEvent(emitter, "meta", meta(traceId, sessionId, messageId));
+            Flux<AgentStreamEvent> stream = agentBffService.streamChat(userId, sessionId, issued, traceId, request);
+            return relaySse(emitter, userId, sessionId, traceId, messageId, lockToken, stream);
+        } catch (IOException | RuntimeException e) {
+            quotaService.releaseSessionLock(sessionId, lockToken);
+            throw e;
+        }
+    }
 
-        StringBuilder answer = new StringBuilder();
-        AtomicBoolean finished = new AtomicBoolean(false);
-        AtomicReference<Disposable> upstream = new AtomicReference<>();
-        AtomicReference<JsonNode> usageRef = new AtomicReference<>();
+    /**
+     * 写操作人工确认/拒绝恢复接口（M6-07）。
+     *
+     * 校验顺序：登录 → 配额(fail-closed) → Python 探活 → 会话归属 → 并发锁(fail-closed)
+     * → actionId 归属/有效期/单次消费 → 审计落盘 → 仅 approved=true 签发 tools:write → 恢复图流式返回。
+     */
+    @PostMapping(value = "/chat/resume", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter resume(@Valid @RequestBody AgentResumeRequest body) throws IOException {
+        UserDTO user = requireUser();
+        Long userId = user.getId();
+        // M6-08：写操作恢复在配额/Redis 不可用时按 fail-closed 拒绝
+        quotaService.checkRateAndQuota(userId, true);
+        if (!agentBffService.isHealthy()) {
+            throw new AgentUnavailableException("Agent 服务不可用，请稍后重试");
+        }
 
-        Runnable completeSuccess = () -> {
-            if (!finished.compareAndSet(false, true)) {
-                return;
-            }
-            disposeUpstream(upstream);
-            String content = answer.toString();
-            JsonNode usage = usageRef.get();
-            agentSseExecutor.execute(() -> {
-                try {
-                    if (!content.isEmpty()) {
-                        Integer tokenIn = usage != null && usage.has("input") ? usage.get("input").asInt() : null;
-                        Integer tokenOut = usage != null && usage.has("output") ? usage.get("output").asInt() : null;
-                        sessionService.saveAssistantMessage(
-                                messageId, sessionId, userId, content, tokenIn, tokenOut);
-                    }
-                    sendEvent(emitter, "done", done(messageId, usage, "stop"));
-                    emitter.complete();
-                } catch (IOException e) {
-                    emitter.completeWithError(e);
-                } catch (RuntimeException e) {
-                    log.error("保存助手消息失败 sessionId={} messageId={}", sessionId, messageId, e);
-                    emitter.completeWithError(e);
-                }
-            });
-        };
+        String sessionId = body.getSessionId().trim();
+        sessionService.requireOwned(userId, sessionId);
+        String lockToken = quotaService.acquireSessionLock(sessionId, true);
+        try {
+            PendingActionService.PendingAction pending =
+                    pendingActionService.consume(body.getActionId(), userId, sessionId);
 
-        Runnable completeFailure = () -> {
-            if (!finished.compareAndSet(false, true)) {
-                return;
-            }
-            disposeUpstream(upstream);
-            String content = answer.toString();
-            agentSseExecutor.execute(() -> {
-                try {
-                    if (!content.isEmpty()) {
-                        sessionService.saveAssistantMessage(messageId, sessionId, userId, content, null, null);
-                    }
-                    emitter.complete();
-                } catch (RuntimeException e) {
-                    log.warn("保存部分回答失败 sessionId={}", sessionId, e);
-                    emitter.completeWithError(e);
-                }
-            });
-        };
+            String traceId = TraceContext.currentTraceId();
+            String messageId = "m-" + Ulid.next();
+            Instant confirmedInstant = Instant.now();
+            LocalDateTime confirmedAt = LocalDateTime.ofInstant(confirmedInstant, ZoneId.systemDefault());
+            boolean approved = Boolean.TRUE.equals(body.getApproved());
 
-        Disposable subscription = agentBffService
-                .streamChat(userId, sessionId, issued, traceId, request)
-                .subscribe(
-                        event -> handleUpstream(event, emitter, answer, usageRef, completeSuccess, completeFailure),
-                        error -> {
-                            AgentCallException mapped = error instanceof AgentCallException
-                                    ? (AgentCallException) error
-                                    : new AgentCallException("AGENT_UNAVAILABLE", 503, true,
-                                    "Agent 调用失败：" + error.getMessage(), error);
-                            try {
-                                sendEvent(emitter, "error", errorBody(
-                                        mapped.getCode(), mapped.getMessage(), mapped.isRetryable()));
-                            } catch (IOException ignored) {
-                                // 客户端已断开
-                            }
-                            completeFailure.run();
-                        },
-                        completeSuccess);
-        upstream.set(subscription);
+            agentAuditService.recordWriteConfirmation(
+                    traceId, userId, sessionId, pending.getActionId(),
+                    pending.getTool(), pending.getSummary(), approved, confirmedAt);
 
-        emitter.onCompletion(() -> disposeUpstream(upstream));
-        emitter.onTimeout(() -> {
-            disposeUpstream(upstream);
-            emitter.complete();
-        });
-        emitter.onError(error -> disposeUpstream(upstream));
-        return emitter;
+            List<String> scopes = approved
+                    ? Arrays.asList(DelegationTokenService.SCOPE_READ, DelegationTokenService.SCOPE_WRITE)
+                    : Collections.singletonList(DelegationTokenService.SCOPE_READ);
+            DelegationTokenService.IssuedToken issued = delegationTokenService.issue(userId, sessionId, scopes);
+
+            AgentPythonResumeRequest request = new AgentPythonResumeRequest();
+            request.setUserId(userId);
+            request.setSessionId(sessionId);
+            request.setActionId(pending.getActionId());
+            request.setApproved(approved);
+            request.setConfirmedAt(confirmedInstant.toString());
+            request.setTraceId(traceId);
+            request.setDelegationToken(issued.getToken());
+
+            SseEmitter emitter = new SseEmitter(SSE_TIMEOUT_MS);
+            Flux<AgentStreamEvent> stream = agentBffService.streamResume(userId, sessionId, issued, traceId, request);
+            return relaySse(emitter, userId, sessionId, traceId, messageId, lockToken, stream);
+        } catch (IOException | RuntimeException e) {
+            quotaService.releaseSessionLock(sessionId, lockToken);
+            throw e;
+        }
     }
 
     @GetMapping("/sessions")
@@ -211,15 +220,178 @@ public class AgentChatController {
         return Result.ok(items);
     }
 
-    @PostMapping("/chat/resume")
-    public ResponseEntity<Result> resume() {
-        // M6-07 实现 interrupt() 恢复；M4 明确返回未实现，避免前端误判写操作成功。
-        return ResponseEntity.status(HttpStatus.NOT_IMPLEMENTED)
-                .body(Result.fail("确认恢复链路在 M6 接入"));
+    /** M6-11：删除会话并同步清理 Python checkpointer、历史消息与锁，写审计。 */
+    @DeleteMapping("/sessions/{sessionId}")
+    public Result deleteSession(@PathVariable("sessionId") String sessionId) {
+        UserDTO user = requireUser();
+        Long userId = user.getId();
+        sessionService.deleteSession(userId, sessionId);
+        quotaService.forceDeleteSessionLock(sessionId);
+        boolean checkpointCleared = agentBffService.deleteCheckpoint(
+                userId, sessionId, TraceContext.currentTraceId());
+        agentAuditService.recordPrivacyAction(
+                userId, sessionId, "delete_session", "删除会话及checkpoint:" + sessionId);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("sessionId", sessionId);
+        data.put("deleted", true);
+        data.put("checkpointCleared", checkpointCleared);
+        return Result.ok(data);
     }
 
-    private void handleUpstream(AgentStreamEvent event, SseEmitter emitter, StringBuilder answer,
+    /** M6-11：查看我的偏好标签。 */
+    @GetMapping("/preferences")
+    public Result listPreferences() {
+        UserDTO user = requireUser();
+        List<UserPreference> prefs = userPreferenceService.listDetailed(user.getId());
+        List<Map<String, Object>> items = prefs.stream().map(pref -> {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("tag", pref.getTag());
+            row.put("category", pref.getCategory());
+            row.put("weight", pref.getWeight());
+            row.put("source", pref.getSource());
+            row.put("evidence", pref.getEvidence());
+            row.put("updatedAt", pref.getUpdatedAt());
+            return row;
+        }).collect(Collectors.toList());
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("items", items);
+        data.put("total", items.size());
+        data.put("cacheHits", userPreferenceService.getCacheHits());
+        data.put("cacheMisses", userPreferenceService.getCacheMisses());
+        return Result.ok(data);
+    }
+
+    /** M6-11：清空用户画像偏好并写审计。 */
+    @DeleteMapping("/preferences")
+    public Result clearPreferences() {
+        UserDTO user = requireUser();
+        int deleted = userPreferenceService.clearPreferences(user.getId());
+        agentAuditService.recordPrivacyAction(
+                user.getId(), null, "clear_preferences", "清空个人画像标签数:" + deleted);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("cleared", true);
+        data.put("deletedCount", deleted);
+        return Result.ok(data);
+    }
+
+    /** M6-08：查看当前用户配额与限流状态。 */
+    @GetMapping("/quota")
+    public Result quota() {
+        UserDTO user = requireUser();
+        return Result.ok(quotaService.quotaStatus(user.getId()));
+    }
+
+    /** M6-10：保存聊天页回答反馈（赞/踩）。 */
+    @PostMapping("/feedback")
+    public Result feedback(@Valid @RequestBody AgentFeedbackRequest body) {
+        UserDTO user = requireUser();
+        sessionService.saveFeedback(
+                user.getId(), body.getSessionId(), body.getMessageId(), body.getRating(), body.getComment());
+        return Result.ok();
+    }
+
+    private SseEmitter relaySse(SseEmitter emitter, Long userId, String sessionId,
+                                String traceId, String messageId, String lockToken,
+                                Flux<AgentStreamEvent> stream) throws IOException {
+        sendEvent(emitter, "meta", meta(traceId, sessionId, messageId));
+
+        StringBuilder answer = new StringBuilder();
+        AtomicBoolean finished = new AtomicBoolean(false);
+        AtomicReference<Disposable> upstream = new AtomicReference<>();
+        AtomicReference<JsonNode> usageRef = new AtomicReference<>();
+        AtomicReference<String> finishReasonRef = new AtomicReference<>("stop");
+        AtomicReference<String> sourcesRef = new AtomicReference<>();
+
+        Runnable releaseAll = () -> {
+            disposeUpstream(upstream);
+            quotaService.releaseSessionLock(sessionId, lockToken);
+        };
+
+        Runnable completeSuccess = () -> {
+            if (!finished.compareAndSet(false, true)) {
+                return;
+            }
+            releaseAll.run();
+            String content = answer.toString();
+            JsonNode usage = usageRef.get();
+            String finishReason = finishReasonRef.get();
+            String sourcesJson = sourcesRef.get();
+            agentSseExecutor.execute(() -> {
+                try {
+                    Integer tokenIn = usage != null && usage.has("input") ? usage.get("input").asInt() : null;
+                    Integer tokenOut = usage != null && usage.has("output") ? usage.get("output").asInt() : null;
+                    if (tokenIn != null || tokenOut != null) {
+                        quotaService.recordTokenUsage(userId,
+                                tokenIn == null ? 0 : tokenIn,
+                                tokenOut == null ? 0 : tokenOut);
+                    }
+                    if (!content.isEmpty()) {
+                        sessionService.saveAssistantMessage(
+                                messageId, sessionId, userId, content, sourcesJson, tokenIn, tokenOut);
+                    }
+                    sendEvent(emitter, "done", done(messageId, usage, finishReason));
+                    emitter.complete();
+                } catch (IOException e) {
+                    emitter.completeWithError(e);
+                } catch (RuntimeException e) {
+                    log.error("保存助手消息失败 sessionId={} messageId={}", sessionId, messageId, e);
+                    emitter.completeWithError(e);
+                }
+            });
+        };
+
+        Runnable completeFailure = () -> {
+            if (!finished.compareAndSet(false, true)) {
+                return;
+            }
+            releaseAll.run();
+            String content = answer.toString();
+            agentSseExecutor.execute(() -> {
+                try {
+                    if (!content.isEmpty()) {
+                        sessionService.saveAssistantMessage(messageId, sessionId, userId, content, null, null);
+                    }
+                    emitter.complete();
+                } catch (RuntimeException e) {
+                    log.warn("保存部分回答失败 sessionId={}", sessionId, e);
+                    emitter.completeWithError(e);
+                }
+            });
+        };
+
+        Disposable subscription = stream.subscribe(
+                event -> handleUpstream(event, userId, sessionId, emitter, answer,
+                        usageRef, finishReasonRef, sourcesRef, completeSuccess, completeFailure),
+                error -> {
+                    AgentCallException mapped = error instanceof AgentCallException
+                            ? (AgentCallException) error
+                            : new AgentCallException("AGENT_UNAVAILABLE", 503, true,
+                            "Agent 调用失败：" + error.getMessage(), error);
+                    try {
+                        sendEvent(emitter, "error", errorBody(
+                                mapped.getCode(), mapped.getMessage(), mapped.isRetryable()));
+                    } catch (IOException ignored) {
+                        // 客户端已断开
+                    }
+                    completeFailure.run();
+                },
+                completeSuccess);
+        upstream.set(subscription);
+
+        emitter.onCompletion(releaseAll);
+        emitter.onTimeout(() -> {
+            releaseAll.run();
+            emitter.complete();
+        });
+        emitter.onError(error -> releaseAll.run());
+        return emitter;
+    }
+
+    private void handleUpstream(AgentStreamEvent event, Long userId, String sessionId,
+                                SseEmitter emitter, StringBuilder answer,
                                 AtomicReference<JsonNode> usageRef,
+                                AtomicReference<String> finishReasonRef,
+                                AtomicReference<String> sourcesRef,
                                 Runnable completeSuccess, Runnable completeFailure) {
         if (event.getEvent() == null || event.getData() == null) {
             return;
@@ -232,6 +404,9 @@ public class AgentChatController {
             if ("done".equals(event.getEvent())) {
                 JsonNode data = objectMapper.readTree(event.getData());
                 usageRef.set(data.get("usage"));
+                if (data.has("finishReason") && !data.get("finishReason").isNull()) {
+                    finishReasonRef.set(data.get("finishReason").asText("stop"));
+                }
                 completeSuccess.run();
                 return;
             }
@@ -240,33 +415,33 @@ public class AgentChatController {
                 completeFailure.run();
                 return;
             }
+            if ("need_confirm".equals(event.getEvent())) {
+                JsonNode data = objectMapper.readTree(event.getData());
+                String actionId = data.path("actionId").asText("");
+                String tool = data.path("tool").asText("write_action");
+                String summary = data.path("summary").asText("");
+                int expiresIn = data.path("expiresIn").asInt(120);
+                pendingActionService.register(actionId, userId, sessionId, tool, summary, expiresIn);
+                finishReasonRef.set("need_confirm");
+            }
+            if ("sources".equals(event.getEvent())) {
+                sourcesRef.set(event.getData());
+            }
             if ("delta".equals(event.getEvent())) {
                 JsonNode data = objectMapper.readTree(event.getData());
                 answer.append(data.path("text").asText(""));
             }
             sendEvent(emitter, event.getEvent(), event.getData());
+        } catch (AgentUnavailableException e) {
+            try {
+                sendEvent(emitter, "error", errorBody("AGENT_UNAVAILABLE", e.getMessage(), true));
+            } catch (IOException ignored) {
+                // ignore
+            }
+            completeFailure.run();
         } catch (IOException e) {
             completeFailure.run();
             emitter.completeWithError(e);
-        }
-    }
-
-    private void enforceRateLimit(Long userId) {
-        long minute = System.currentTimeMillis() / 60_000L;
-        String key = "agent:chat:rate:" + userId + ":" + minute;
-        try {
-            Long count = stringRedisTemplate.opsForValue().increment(key);
-            if (count != null && count == 1L) {
-                stringRedisTemplate.expire(key, 70, TimeUnit.SECONDS);
-            }
-            if (count != null && count > RATE_LIMIT_PER_MINUTE) {
-                throw new AgentRateLimitException();
-            }
-        } catch (AgentRateLimitException e) {
-            throw e;
-        } catch (RuntimeException e) {
-            // Redis 故障不阻断对话；M6-08 会改为 fail-closed 的配额组件
-            log.warn("对话限流不可用，放行本次请求 userId={}", userId, e);
         }
     }
 
@@ -317,7 +492,7 @@ public class AgentChatController {
         if (usage != null) {
             data.put("usage", usage);
         }
-        data.put("finishReason", finishReason);
+        data.put("finishReason", finishReason == null ? "stop" : finishReason);
         return objectMapper.writeValueAsString(data);
     }
 

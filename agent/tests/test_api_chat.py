@@ -26,6 +26,18 @@ class FakeChatService:
         yield AgentEvent(event="delta", data={"text": "你好"})
         yield AgentEvent(event="done", data={"messageId": "m-1", "usage": {"input": 1, "output": 1}})
 
+    async def resume(self, **kwargs):
+        self.calls.append({"resume": True, **kwargs})
+        yield AgentEvent(
+            event="meta", data={"traceId": kwargs["trace_id"], "sessionId": kwargs["session_id"]}
+        )
+        yield AgentEvent(event="delta", data={"text": "已恢复执行"})
+        yield AgentEvent(event="done", data={"messageId": "m-2", "usage": {"input": 1, "output": 1}})
+
+    async def delete_checkpoint(self, user_id: int, session_id: str) -> bool:
+        self.calls.append({"delete_checkpoint": True, "user_id": user_id, "session_id": session_id})
+        return True
+
     async def aclose(self) -> None:
         return None
 
@@ -103,14 +115,15 @@ def test_invalid_payload_returns_400():
     assert response.json()["code"] == "INVALID_ARGUMENT"
 
 
-def test_resume_is_explicitly_not_implemented():
-    app, _ = make_app()
+def test_resume_streams_sse_events():
+    app, service = make_app()
     body = json.dumps(
         {
             "userId": 1,
             "sessionId": "s-1",
             "actionId": "act-1",
             "approved": True,
+            "confirmedAt": "2026-12-16T10:00:00Z",
             "delegationToken": "delegation-token",
         }
     ).encode()
@@ -123,5 +136,25 @@ def test_resume_is_explicitly_not_implemented():
     }
     with TestClient(app) as client:
         response = client.post("/v1/chat/resume", content=body, headers=headers)
-    assert response.status_code == 501
-    assert response.json()["code"] == "NOT_IMPLEMENTED"
+    assert response.status_code == 200
+    assert "event: meta" in response.text
+    assert "event: delta" in response.text
+    assert "event: done" in response.text
+    assert service.calls[0]["action_id"] == "act-1"
+    assert service.calls[0]["approved"] is True
+
+
+def test_delete_session_checkpoint_endpoint():
+    app, service = make_app()
+    path = "/internal/sessions/1/s-del/checkpoint"
+    timestamp = int(time.time())
+    headers = {
+        "X-Internal-Timestamp": str(timestamp),
+        "X-Internal-Nonce": "api-nonce-del-cp",
+        "X-Internal-Signature": sign(SECRET, "DELETE", path, timestamp, "api-nonce-del-cp", b""),
+    }
+    with TestClient(app) as client:
+        response = client.delete(path, headers=headers)
+    assert response.status_code == 200
+    assert response.json()["data"]["cleared"] is True
+    assert service.calls[0]["delete_checkpoint"] is True

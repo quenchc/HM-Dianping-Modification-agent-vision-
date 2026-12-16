@@ -1,8 +1,11 @@
 package com.hmdp.agent;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import com.hmdp.entity.AgentFeedback;
 import com.hmdp.entity.AgentMessage;
 import com.hmdp.entity.AgentSession;
+import com.hmdp.mapper.AgentFeedbackMapper;
 import com.hmdp.mapper.AgentMessageMapper;
 import com.hmdp.mapper.AgentSessionMapper;
 import com.hmdp.mq.event.Ulid;
@@ -31,6 +34,9 @@ public class AgentSessionService {
 
     @Resource
     private AgentMessageMapper messageMapper;
+
+    @Resource
+    private AgentFeedbackMapper feedbackMapper;
 
     /** sessionId 为空则新建；否则校验归属。 */
     @Transactional
@@ -81,12 +87,19 @@ public class AgentSessionService {
     @Transactional
     public AgentMessage saveAssistantMessage(String messageId, String sessionId, Long userId, String content,
                                              Integer tokenIn, Integer tokenOut) {
+        return saveAssistantMessage(messageId, sessionId, userId, content, null, tokenIn, tokenOut);
+    }
+
+    @Transactional
+    public AgentMessage saveAssistantMessage(String messageId, String sessionId, Long userId, String content,
+                                             String citations, Integer tokenIn, Integer tokenOut) {
         AgentMessage message = new AgentMessage()
                 .setMessageId(messageId)
                 .setSessionId(sessionId)
                 .setUserId(userId)
                 .setRole(AgentMessage.ROLE_ASSISTANT)
                 .setContent(content == null ? "" : content)
+                .setCitations(citations)
                 .setTokenIn(tokenIn)
                 .setTokenOut(tokenOut);
         messageMapper.insert(message);
@@ -102,6 +115,46 @@ public class AgentSessionService {
 
     public List<AgentSession> listSessions(Long userId) {
         return sessionMapper.listByUser(userId, MAX_SESSIONS);
+    }
+
+    /** 删除会话及其历史消息与反馈（M6-11）；越权统一 403。 */
+    @Transactional
+    public void deleteSession(Long userId, String sessionId) {
+        requireOwned(userId, sessionId);
+        messageMapper.delete(new QueryWrapper<AgentMessage>().eq("session_id", sessionId));
+        if (feedbackMapper != null) {
+            feedbackMapper.deleteBySession(sessionId);
+        }
+        sessionMapper.delete(new QueryWrapper<AgentSession>()
+                .eq("session_id", sessionId)
+                .eq("user_id", userId));
+    }
+
+    /** 记录或更新用户对某条助手回答的反馈（M6-10）。 */
+    @Transactional
+    public void saveFeedback(Long userId, String sessionId, String messageId, int rating, String comment) {
+        requireOwned(userId, sessionId);
+        int safeRating = rating >= 0 ? 1 : -1;
+        String safeComment = comment == null ? null : comment.trim();
+        if (safeComment != null && safeComment.length() > 255) {
+            safeComment = safeComment.substring(0, 255);
+        }
+        AgentFeedback existing = feedbackMapper.findByUserAndMessage(userId, messageId);
+        if (existing == null) {
+            AgentFeedback row = new AgentFeedback()
+                    .setUserId(userId)
+                    .setSessionId(sessionId)
+                    .setMessageId(messageId)
+                    .setRating(safeRating)
+                    .setComment(safeComment)
+                    .setCreatedAt(LocalDateTime.now());
+            feedbackMapper.insert(row);
+        } else {
+            feedbackMapper.update(null, new UpdateWrapper<AgentFeedback>()
+                    .eq("id", existing.getId())
+                    .set("rating", safeRating)
+                    .set("comment", safeComment));
+        }
     }
 
     private AgentSession findBySessionId(String sessionId) {

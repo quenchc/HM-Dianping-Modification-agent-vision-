@@ -96,6 +96,13 @@ hmdp:
       # 同一 Idempotency-Key 的最终响应保留 24 小时
       ttl-seconds: ${AGENT_IDEMPOTENCY_TTL:86400}
       lock-ttl-seconds: ${AGENT_IDEMPOTENCY_LOCK_TTL:60}
+  profile:
+    min-weight: ${PROFILE_MIN_WEIGHT:0.05}
+    decay-enabled: ${PROFILE_DECAY_ENABLED:true}
+    decay-cron: ${PROFILE_DECAY_CRON:0 0 3 * * ?}
+  audit:
+    retention-days: ${AUDIT_RETENTION_DAYS:90}
+    retention-cron: ${AUDIT_RETENTION_CRON:0 30 3 * * ?}
   trace:
     header-name: ${TRACE_HEADER_NAME:X-Trace-Id}
 
@@ -105,7 +112,12 @@ agent:
   connect-timeout-ms: ${AGENT_CONNECT_TIMEOUT_MS:300}
   read-timeout-ms: ${AGENT_READ_TIMEOUT_MS:1500}
   chat-path: ${AGENT_CHAT_PATH:/v1/chat/stream}
+  resume-path: ${AGENT_RESUME_PATH:/v1/chat/resume}
   chat-timeout-seconds: ${AGENT_CHAT_TIMEOUT_SECONDS:300}
+  rate-limit-per-minute: ${AGENT_RATE_LIMIT_PER_MINUTE:20}
+  daily-token-quota: ${AGENT_DAILY_TOKEN_QUOTA:200000}
+  session-lock-ttl-seconds: ${AGENT_SESSION_LOCK_TTL_SECONDS:120}
+  confirm-ttl-seconds: ${AGENT_CONFIRM_TTL_SECONDS:120}
   sse:
     core-size: ${AGENT_SSE_CORE_SIZE:16}
     max-size: ${AGENT_SSE_MAX_SIZE:64}

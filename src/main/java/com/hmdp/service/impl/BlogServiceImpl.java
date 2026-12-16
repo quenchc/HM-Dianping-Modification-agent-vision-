@@ -7,6 +7,7 @@ import com.hmdp.dto.UserDTO;
 import com.hmdp.entity.Blog;
 import com.hmdp.entity.User;
 import com.hmdp.mapper.BlogMapper;
+import com.hmdp.profile.UserBehaviorPublisher;
 import com.hmdp.service.IBlogService;
 import com.hmdp.service.IUserService;
 import com.hmdp.utils.SystemConstants;
@@ -35,6 +36,8 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
     private StringRedisTemplate stringRedisTemplate;
     @Resource
     private IUserService userService;
+    @Resource
+    private UserBehaviorPublisher userBehaviorPublisher;
 
     /** 点赞切换原子脚本：返回 1 点赞，-1 取消 */
     private static final RedisScript<Long> LIKE_TOGGLE_SCRIPT = new DefaultRedisScript<>(
@@ -80,6 +83,9 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
             update().setSql("liked = liked - 1").eq("id", id).update();
         }
         Blog blog = getById(id);
+        if (op != null && op > 0 && blog != null && userBehaviorPublisher != null) {
+            userBehaviorPublisher.blogLiked(userId, blog);
+        }
         return Result.ok(blog == null ? null : blog.getLiked());
     }
 
@@ -93,7 +99,14 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
                 FAVORITE_TOGGLE_SCRIPT,
                 Arrays.asList(BLOG_FAVORITE_KEY + id),
                 String.valueOf(user.getId()));
-        return Result.ok(op != null && op > 0);
+        boolean favorited = op != null && op > 0;
+        if (favorited && userBehaviorPublisher != null) {
+            Blog blog = getById(id);
+            if (blog != null) {
+                userBehaviorPublisher.blogFavorited(user.getId(), blog);
+            }
+        }
+        return Result.ok(favorited);
     }
 
     /** 填充查询结果：作者昵称、头像，以及当前用户是否已点赞。 */

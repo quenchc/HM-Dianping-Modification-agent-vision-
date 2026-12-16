@@ -44,5 +44,9 @@ public class AgentToolAudit implements Serializable {
 
     private String actionId;
 
+    private LocalDateTime confirmedAt;
+
+    private Integer isWrite;
+
     private LocalDateTime createdAt;
 }

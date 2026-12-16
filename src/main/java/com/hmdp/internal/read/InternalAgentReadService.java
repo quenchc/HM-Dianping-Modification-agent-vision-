@@ -14,6 +14,7 @@ import com.hmdp.internal.dto.ShopDetail;
 import com.hmdp.internal.dto.ShopSummary;
 import com.hmdp.internal.dto.VoucherSummary;
 import com.hmdp.mapper.UserPreferenceMapper;
+import com.hmdp.profile.UserPreferenceService;
 import com.hmdp.seckill.SeckillResultService;
 import com.hmdp.seckill.SeckillResultVO;
 import com.hmdp.service.ISeckillVoucherService;
@@ -54,6 +55,9 @@ public class InternalAgentReadService {
 
     @Resource
     private UserPreferenceMapper userPreferenceMapper;
+
+    @Resource
+    private UserPreferenceService userPreferenceService;
 
     public ListResult<ShopSummary> searchShops(String keyword, Long typeId, Double x, Double y,
                                                Long maxAvgPrice, String sortBy, int page) {
@@ -148,6 +152,9 @@ public class InternalAgentReadService {
 
     public ProfileResponse profile(Long userId, int limit) {
         int safeLimit = clamp(limit, 1, MAX_PROFILE_TAGS);
+        if (userPreferenceService != null) {
+            return userPreferenceService.getProfile(userId, safeLimit);
+        }
         List<UserPreference> preferences = userPreferenceMapper.findTop(userId, safeLimit);
         LocalDateTime updatedAt = preferences.stream()
                 .map(UserPreference::getUpdatedAt)

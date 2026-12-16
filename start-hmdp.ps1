@@ -20,6 +20,8 @@ param(
     [switch]$SkipInfra,
     [switch]$SkipPython,
     [switch]$SkipNginx,
+    [int]$JavaPort = 8081,
+    [int]$AgentPort = 8090,
     [string]$DbPassword
 )
 
@@ -49,6 +51,24 @@ function Get-ListenerPid([int]$Port) {
     return [int]$parts[$parts.Count - 1]
 }
 function Test-Listening([int]$Port) { return (Get-ListenerPid $Port) -gt 0 }
+
+function Test-PortExcludedByWinNat([int]$Port) {
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $lines = netsh interface ipv4 show excludedportrange protocol=tcp 2>$null
+        foreach ($line in $lines) {
+            if ($line -match '^\s*(\d+)\s+(\d+)') {
+                $start = [int]$matches[1]
+                $end = [int]$matches[2]
+                if ($Port -ge $start -and $Port -le $end) { return "$start-$end" }
+            }
+        }
+        return $null
+    } finally {
+        $ErrorActionPreference = $old
+    }
+}
 
 function Import-DotEnv([string]$Path) {
     if (-not (Test-Path $Path)) { return }
@@ -328,8 +348,16 @@ if ((-not (Test-Path $jwtPrivate)) -or (-not (Test-Path $agentPrivate))) {
 }
 
 # ---------- 5/8 启动 Java ----------
-Write-Host "== 5/8 启动后端 ==" -ForegroundColor Cyan
-$oldPid = Get-ListenerPid 8081
+Write-Host "== 5/8 启动后端(:$JavaPort) ==" -ForegroundColor Cyan
+$excludedJava = Test-PortExcludedByWinNat $JavaPort
+if ($excludedJava) {
+    throw "端口 $JavaPort 被 Windows Hyper-V/WinNAT 动态保留区间（$excludedJava）占用！临时解决：加参数 -JavaPort 18081 -AgentPort 18090 -SkipNginx；永久解决（管理员 PowerShell）：net stop winnat ; net start winnat"
+}
+$env:SERVER_PORT = "$JavaPort"
+$env:AGENT_BASE_URL = "http://127.0.0.1:$AgentPort"
+$env:JAVA_BASE_URL = "http://127.0.0.1:$JavaPort"
+
+$oldPid = Get-ListenerPid $JavaPort
 if ($oldPid -gt 0) {
     $p = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
     if ($p -and $p.ProcessName -eq "java") {
@@ -337,7 +365,7 @@ if ($oldPid -gt 0) {
         Stop-Process -Id $oldPid -Force
         Start-Sleep -Seconds 2
     } else {
-        Write-Warning "8081 被非 java 进程占用（PID=$oldPid），请自行确认"
+        Write-Warning "$JavaPort 被非 java 进程占用（PID=$oldPid），请自行确认"
     }
 }
 
@@ -371,7 +399,7 @@ $ok = $false
 for ($i = 0; $i -lt 90; $i++) {
     Start-Sleep -Seconds 1
     try {
-        $r = Invoke-WebRequest -Uri "http://127.0.0.1:8081/actuator/health" -UseBasicParsing -TimeoutSec 2
+        $r = Invoke-WebRequest -Uri "http://127.0.0.1:$JavaPort/actuator/health" -UseBasicParsing -TimeoutSec 2
         if ($r.StatusCode -eq 200) { $ok = $true; break }
     } catch { }
 }
@@ -381,7 +409,7 @@ if (-not $ok) {
     Get-Content $JavaErr -Tail 30 -ErrorAction SilentlyContinue
     exit 1
 }
-Write-Host "   后端已启动 (http://127.0.0.1:8081/actuator/health)" -ForegroundColor Green
+Write-Host "   后端已启动 (http://127.0.0.1:$JavaPort/actuator/health)" -ForegroundColor Green
 
 # ---------- 6/8 Python Agent ----------
 Write-Host "== 6/8 启动 Python Agent ==" -ForegroundColor Cyan
@@ -439,7 +467,11 @@ if ($SkipPython) {
         New-Item -ItemType File -Path $stamp -Force | Out-Null
     }
 
-    $oldAgent = Get-ListenerPid 8090
+    $excludedAgent = Test-PortExcludedByWinNat $AgentPort
+    if ($excludedAgent) {
+        throw "端口 $AgentPort 被 Windows Hyper-V/WinNAT 动态保留区间（$excludedAgent）占用！请加参数 -AgentPort 18090 或以管理员运行 net stop winnat ; net start winnat"
+    }
+    $oldAgent = Get-ListenerPid $AgentPort
     if ($oldAgent -gt 0) {
         $ap = Get-Process -Id $oldAgent -ErrorAction SilentlyContinue
         if ($ap -and $ap.ProcessName -match "python") {
@@ -455,14 +487,14 @@ if ($SkipPython) {
     }
 
     Start-Process -FilePath $Py -ArgumentList @(
-        "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8090", "--log-level", "info"
+        "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "$AgentPort", "--log-level", "info"
     ) -WorkingDirectory $AgentDir -WindowStyle Hidden -RedirectStandardOutput $AgentLog -RedirectStandardError $AgentErr
 
     $agentOk = $false
     for ($i = 0; $i -lt 45; $i++) {
         Start-Sleep -Seconds 1
         try {
-            $ar = Invoke-WebRequest -Uri "http://127.0.0.1:8090/health" -UseBasicParsing -TimeoutSec 2
+            $ar = Invoke-WebRequest -Uri "http://127.0.0.1:$AgentPort/health" -UseBasicParsing -TimeoutSec 2
             if ($ar.StatusCode -eq 200) { $agentOk = $true; break }
         } catch { }
     }
@@ -471,7 +503,7 @@ if ($SkipPython) {
         Get-Content $AgentErr -Tail 30 -ErrorAction SilentlyContinue
         exit 1
     }
-    Write-Host "   Agent 已启动 (http://127.0.0.1:8090/health)" -ForegroundColor Green
+    Write-Host "   Agent 已启动 (http://127.0.0.1:$AgentPort/health)" -ForegroundColor Green
 }
 
 # ---------- 7/8 Nginx ----------
@@ -499,8 +531,8 @@ if ($SkipNginx) {
 Write-Host ""
 Write-Host "===== 环境就绪 =====" -ForegroundColor Green
 Write-Host "  前端页面： http://localhost:8080/login.html"
-Write-Host "  Java    ： http://127.0.0.1:8081/actuator/health"
-if (-not $SkipPython) { Write-Host "  Agent   ： http://127.0.0.1:8090/health" }
+Write-Host "  Java    ： http://127.0.0.1:$JavaPort/actuator/health"
+if (-not $SkipPython) { Write-Host "  Agent   ： http://127.0.0.1:$AgentPort/health" }
 Write-Host ""
 Write-Host "  日志："
 Write-Host "    Java 应用  : $LogDir\hmdp.log"

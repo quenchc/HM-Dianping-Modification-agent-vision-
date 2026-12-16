@@ -9,7 +9,7 @@
 
 - `shop-detail.html`（M2 / M4）：秒杀按钮收到 202 后每 500ms 轮询
   `GET /api/voucher-order/result/{requestId}`，终态停止，503/429 分别提示；新增“问助手”入口跳转至 `chat.html`。
-- `chat.html`（M4）：C 端探店助手最小聊天页，原生 JS + `fetch` 流式解析 SSE（`meta`/`tool_start`/`tool_end`/`delta`/`done`/`error`），支持错误重试与 320px 移动端适配。
+- `chat.html`（M4 / M6）：C 端探店助手完整聊天页，原生 JS + `fetch` 流式解析 SSE（`meta`/`tool_start`/`tool_end`/`card`/`sources`/`need_confirm`/`delta`/`done`/`error`），支持店铺/券/订单/来源/确认（120s 倒计时）五类卡片、停止生成（`AbortController`）、赞/踩反馈、历史会话切换与删除、个人偏好查看与清空、320px 移动端适配。
 
 ## 部署方式
 

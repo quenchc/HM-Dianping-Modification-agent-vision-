@@ -33,4 +33,6 @@ class ResumeRequest(BaseModel):
     sessionId: str = Field(min_length=1, max_length=64)
     actionId: str = Field(min_length=1, max_length=64)
     approved: bool
+    confirmedAt: str | None = Field(default=None, max_length=64)
+    traceId: str | None = Field(default=None, max_length=64)
     delegationToken: str = Field(min_length=10)

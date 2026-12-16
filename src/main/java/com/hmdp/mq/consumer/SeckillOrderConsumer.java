@@ -8,6 +8,7 @@ import com.hmdp.mq.constant.MqConstants;
 import com.hmdp.mq.event.EventEnvelope;
 import com.hmdp.mq.event.payload.OrderTimeoutCheckEvent;
 import com.hmdp.mq.event.payload.SeckillOrderRequestedEvent;
+import com.hmdp.profile.UserBehaviorPublisher;
 import com.hmdp.seckill.AfterCommit;
 import com.hmdp.seckill.OrderTimeoutSender;
 import com.hmdp.seckill.SeckillCacheService;
@@ -54,6 +55,9 @@ public class SeckillOrderConsumer extends AbstractEventConsumer<SeckillOrderRequ
 
     @Resource
     private SeckillMetrics metrics;
+
+    @Resource
+    private UserBehaviorPublisher userBehaviorPublisher;
 
     public SeckillOrderConsumer() {
         super(SeckillOrderRequestedEvent.class, MqConstants.Groups.ORDER);
@@ -124,6 +128,9 @@ public class SeckillOrderConsumer extends AbstractEventConsumer<SeckillOrderRequ
         AfterCommit.run(() -> {
             cacheService.markCreated(requestId, orderId);
             timeoutSender.send(new OrderTimeoutCheckEvent(orderId, requestId, userId, voucherId), userId);
+            if (userBehaviorPublisher != null) {
+                userBehaviorPublisher.orderCreated(userId, orderId, voucherId);
+            }
         });
     }
 

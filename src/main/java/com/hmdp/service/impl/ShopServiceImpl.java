@@ -4,12 +4,15 @@ import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.dto.Result;
+import com.hmdp.dto.UserDTO;
 import com.hmdp.entity.Shop;
 import com.hmdp.internal.rag.ContentChangePublisher;
 import com.hmdp.mapper.ShopMapper;
+import com.hmdp.profile.UserBehaviorPublisher;
 import com.hmdp.seckill.AfterCommit;
 import com.hmdp.service.IShopService;
 import com.hmdp.utils.SystemConstants;
+import com.hmdp.utils.UserHolder;
 import org.springframework.data.geo.Circle;
 import org.springframework.data.geo.Distance;
 import org.springframework.data.geo.GeoResult;
@@ -47,6 +50,9 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
     @Resource
     private ContentChangePublisher contentChangePublisher;
 
+    @Resource
+    private UserBehaviorPublisher userBehaviorPublisher;
+
     /** 附近搜索半径（公里） */
     private static final double NEARBY_RADIUS_KM = 5.0;
     /** 热度批量脚本：一次往返取回多个商铺热度分 */
@@ -64,14 +70,27 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
     public Result queryById(long id) {
         String shopJson = stringRedisTemplate.opsForValue().get(CACHE_SHOP_KEY + id);
         if (StrUtil.isNotBlank(shopJson)) {
-            return Result.ok(JSONUtil.toBean(shopJson, Shop.class));
+            Shop cached = JSONUtil.toBean(shopJson, Shop.class);
+            publishShopViewQuietly(cached);
+            return Result.ok(cached);
         }
         Shop shop = getById(id);
         if (shop == null) {
             return Result.fail("店铺不存在");
         }
         stringRedisTemplate.opsForValue().set(CACHE_SHOP_KEY + id, JSONUtil.toJsonStr(shop), CACHE_SHOP_TTL, TimeUnit.MINUTES);
+        publishShopViewQuietly(shop);
         return Result.ok(shop);
+    }
+
+    private void publishShopViewQuietly(Shop shop) {
+        if (userBehaviorPublisher == null || shop == null) {
+            return;
+        }
+        UserDTO current = UserHolder.getUser();
+        if (current != null && current.getId() != null) {
+            userBehaviorPublisher.shopViewed(current.getId(), shop);
+        }
     }
 
     @Override

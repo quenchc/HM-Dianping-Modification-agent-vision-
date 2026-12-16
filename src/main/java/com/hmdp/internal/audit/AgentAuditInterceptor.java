@@ -7,14 +7,20 @@ import org.springframework.web.servlet.HandlerInterceptor;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeParseException;
 
 /**
- * 工具审计拦截器（M3-07）。
+ * 工具审计拦截器（M3-07 / M6-09）。
  *
  * 顺序在 scope 校验之前注册，确保“被 scope 拒绝的调用”也会落审计。
+ * M6-09 补齐写操作标记与用户确认时间（X-Action-Confirmed-At）。
  */
 public class AgentAuditInterceptor implements HandlerInterceptor {
 
+    public static final String HEADER_CONFIRMED_AT = "X-Action-Confirmed-At";
     private static final String START_ATTR = AgentAuditInterceptor.class.getName() + ".start";
 
     private final AgentAuditService auditService;
@@ -50,12 +56,15 @@ public class AgentAuditInterceptor implements HandlerInterceptor {
         if (resultCode == null) {
             resultCode = response.getStatus() < 400 ? "OK" : "HTTP_" + response.getStatus();
         }
+        String tool = toolNameResolver.resolve(request.getRequestURI(), request.getMethod());
+        boolean isWrite = AgentAuditService.isWriteTool(tool);
+        LocalDateTime confirmedAt = parseConfirmedAt(request.getHeader(HEADER_CONFIRMED_AT));
 
         AgentToolAudit audit = new AgentToolAudit()
                 .setTraceId(TraceContext.currentTraceId())
                 .setUserId(principal.getUserId())
                 .setSessionId(principal.getSessionId())
-                .setTool(toolNameResolver.resolve(request.getRequestURI(), request.getMethod()))
+                .setTool(tool)
                 .setHttpMethod(request.getMethod())
                 .setPath(request.getRequestURI())
                 .setArgsSummary(summarizer.summarize(request))
@@ -63,7 +72,25 @@ public class AgentAuditInterceptor implements HandlerInterceptor {
                 .setHttpStatus(response.getStatus())
                 .setLatencyMs((int) Math.max(0, latency))
                 .setActionId(request.getAttribute(AuditAttributes.ACTION_ID) instanceof String
-                        ? (String) request.getAttribute(AuditAttributes.ACTION_ID) : null);
+                        ? (String) request.getAttribute(AuditAttributes.ACTION_ID) : null)
+                .setConfirmedAt(confirmedAt)
+                .setIsWrite(isWrite ? 1 : 0);
         auditService.record(audit);
+    }
+
+    static LocalDateTime parseConfirmedAt(String header) {
+        if (header == null || header.trim().isEmpty()) {
+            return null;
+        }
+        String value = header.trim();
+        try {
+            return LocalDateTime.ofInstant(Instant.parse(value), ZoneId.systemDefault());
+        } catch (DateTimeParseException ignored) {
+            try {
+                return LocalDateTime.parse(value);
+            } catch (DateTimeParseException ignoredAgain) {
+                return null;
+            }
+        }
     }
 }

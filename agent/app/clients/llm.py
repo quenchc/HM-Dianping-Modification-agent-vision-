@@ -39,10 +39,14 @@ _FOOD_TERMS = [
 _OUT_OF_SCOPE_TERMS = ["天气", "股票", "基金", "写代码", "翻译", "政治", "世界杯", "彩票"]
 _CHITCHAT_TERMS = ["你好", "在吗", "谢谢", "hi", "hello", "嗨"]
 _KNOWLEDGE_TERMS = ["评价", "招牌", "好吃吗", "怎么样", "探店", "推荐菜", "口碑"]
+_CLAIM_TERMS = ["领券", "领取", "帮我领", "领一下", "领这张", "领张"]
+_SECKILL_TERMS = ["秒杀", "抢购", "帮我抢", "抢一下", "抢这张"]
+_ORDER_RESULT_TERMS = ["订单", "排队", "结果", "状态", "查单"]
 _ORDER_TERMS = ["秒杀", "订单", "排队", "抢购", "下单"]
 _COUPON_TERMS = ["券", "优惠", "团购", "打折", "代金券"]
 _DETAIL_TERMS = ["详情", "地址", "营业", "几点", "电话", "在哪", "怎么走", "人均多少"]
 _RECOMMEND_TERMS = ["推荐", "附近", "好吃", "吃什么", "哪家", "找家", "找一家", "随便", "找点吃", "找吃的"]
+_PREFERENCE_CUES = ["不吃辣", "不要辣", "喜欢吃", "偏好", "记住我", "口味", "忌口", "我的偏好"]
 
 
 class LLMProvider(Protocol):
@@ -76,6 +80,55 @@ def extract_shop_id(text: str) -> int | None:
     return None
 
 
+def extract_voucher_id(text: str) -> int | None:
+    patterns = [
+        r"voucherId\s*[=:：]?\s*(\d+)",
+        r"(?:优惠券|秒杀券|代金券|券)\s*(?:id|ID|编号|#)?\s*[=:：]?\s*(\d+)",
+        r"(\d+)\s*号(?:优惠券|秒杀券|代金券|券)",
+        r"(?:领取|领券|秒杀|抢购)\s*(?:id|ID|#)?\s*(\d+)",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def extract_request_id(text: str) -> str | None:
+    patterns = [
+        r"requestId\s*[=:：]?\s*([A-Za-z0-9_-]{6,64})",
+        r"(?:请求|单号|订单)\s*(?:id|ID|号)?\s*[=:：]?\s*([0-9A-HJKMNP-TV-Z]{20,32}|r-[A-Za-z0-9_-]{4,32})",
+        r"\b(r-[A-Za-z0-9_-]{4,32})\b",
+        r"\b(01[0-9A-HJKMNP-TV-Z]{24})\b",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text)
+        if match:
+            return match.group(1)
+    return None
+
+
+def extract_preference_tags(text: str) -> list[str]:
+    tags: list[str] = []
+    if "不吃辣" in text or "不要辣" in text or "怕辣" in text:
+        tags.append("不吃辣")
+    if "清淡" in text:
+        tags.append("清淡")
+    if any(cue in text for cue in ("记住", "喜欢", "偏好", "爱吃")):
+        for term in _FOOD_TERMS:
+            if term in text and term not in tags:
+                tags.append(term)
+        price = extract_max_price(text)
+        if price is not None:
+            if price <= 50:
+                tags.append("人均50以内")
+            elif price <= 100:
+                tags.append("人均100以内")
+            elif price <= 200:
+                tags.append("人均200以内")
+    return tags[:5]
+
+
 def extract_max_price(text: str) -> int | None:
     patterns = [r"人均\s*(\d+)", r"(\d+)\s*元\s*(?:以内|以下|左右)?", r"预算\s*(\d+)"]
     for pattern in patterns:
@@ -97,23 +150,43 @@ def extract_keyword(text: str) -> str | None:
 def rule_route(message: str) -> IntentResult:
     text = message.strip()
     lowered = text.lower()
+    voucher_id = extract_voucher_id(text)
+    request_id = extract_request_id(text)
+    pref_tags = extract_preference_tags(text)
     slots = Slots(
         keyword=extract_keyword(text),
         max_avg_price=extract_max_price(text),
         shop_id=extract_shop_id(text),
+        voucher_id=voucher_id,
+        request_id=request_id,
+        preference_tags=pref_tags,
     )
     if any(term in lowered for term in _OUT_OF_SCOPE_TERMS):
         intent = Intent.OUT_OF_SCOPE
     elif any(term in lowered for term in _CHITCHAT_TERMS) and len(text) <= 20:
         intent = Intent.CHITCHAT
+    elif request_id and any(term in text for term in _ORDER_RESULT_TERMS):
+        intent = Intent.ORDER
+        slots.action = "order_result"
+    elif any(term in text for term in _SECKILL_TERMS) and (voucher_id or slots.shop_id):
+        intent = Intent.ORDER
+        slots.action = "seckill"
+    elif any(term in text for term in _CLAIM_TERMS) and (voucher_id or slots.shop_id):
+        intent = Intent.COUPON
+        slots.action = "claim"
     elif any(term in text for term in _ORDER_TERMS):
         intent = Intent.ORDER
+        if request_id:
+            slots.action = "order_result"
     elif any(term in text for term in _KNOWLEDGE_TERMS):
         intent = Intent.KNOWLEDGE
     elif any(term in text for term in _COUPON_TERMS):
         intent = Intent.COUPON
     elif any(term in text for term in _DETAIL_TERMS):
         intent = Intent.DETAIL
+    elif pref_tags and not any(term in text for term in _RECOMMEND_TERMS) and not slots.shop_id:
+        intent = Intent.RECOMMEND
+        slots.action = "update_profile"
     elif any(term in text for term in _RECOMMEND_TERMS) or slots.keyword:
         intent = Intent.RECOMMEND
     else:
@@ -123,6 +196,21 @@ def rule_route(message: str) -> IntentResult:
 
 def rule_plan(message: str, intent: IntentResult, retry: bool = False) -> PlanResult:
     slots = intent.slots
+    if slots.action == "update_profile" and slots.preference_tags:
+        return PlanResult(
+            calls=[
+                ToolCall(
+                    name="update_preference",
+                    arguments={"tags": slots.preference_tags, "evidence": message[:120]},
+                )
+            ],
+            reason="rule-plan-profile",
+        )
+    if intent.intent == Intent.ORDER and slots.request_id:
+        return PlanResult(
+            calls=[ToolCall(name="get_order_result", arguments={"request_id": slots.request_id})],
+            reason="rule-plan-order-result",
+        )
     if intent.intent in (Intent.RECOMMEND, Intent.SEARCH):
         args: dict[str, Any] = {"page": slots.page}
         if slots.keyword:
@@ -134,7 +222,15 @@ def rule_plan(message: str, intent: IntentResult, retry: bool = False) -> PlanRe
         if slots.x is not None and slots.y is not None:
             args["x"] = slots.x
             args["y"] = slots.y
-        return PlanResult(calls=[ToolCall(name="search_shops", arguments=args)], reason="rule-plan")
+        calls = [ToolCall(name="search_shops", arguments=args)]
+        if slots.preference_tags and not retry:
+            calls.append(
+                ToolCall(
+                    name="update_preference",
+                    arguments={"tags": slots.preference_tags, "evidence": message[:120]},
+                )
+            )
+        return PlanResult(calls=calls, reason="rule-plan")
     if intent.intent == Intent.DETAIL:
         if slots.shop_id:
             return PlanResult(
@@ -326,12 +422,44 @@ def _mock_answer(
         lead = "根据检索到的资料：" if not prefix else ""
         return f"{lead}{excerpt} [1]。想看另一家或换个口味，可以告诉我店名。"
     for result in tool_results:
-        if not result.get("ok"):
-            continue
+        tool = result.get("tool")
+        ok = bool(result.get("ok"))
+        code = str(result.get("code") or "")
+        msg = str(result.get("message") or "")
         data = result.get("data")
-        if not isinstance(data, dict):
+        if tool == "claim_voucher":
+            if ok:
+                return "可在卡包中查看已领取的优惠券。" if prefix else "优惠券已领取成功，可在卡包中查看。"
+            if code == "VOUCHER_ALREADY_CLAIMED":
+                return "这张券你已经领过一次，每人限领一张；可以看看同店其他优惠券。"
+            if code == "VOUCHER_IS_SECKILL":
+                return "这是一张秒杀券，需要通过秒杀抢购参与，可以告诉我“帮我秒杀这张券”。"
+            return f"领取未成功（{msg or code}），可以换一张优惠券试试。"
+        if tool == "seckill_voucher":
+            if ok and isinstance(data, dict):
+                req_id = data.get("requestId") or ""
+                return f"排队单号 {req_id}，卡片会自动刷新最终结果。" if prefix else f"秒杀请求已进入排队（单号 {req_id}），请稍候查看结果。"
+            if code == "SECKILL_SOLD_OUT":
+                return "很遗憾，该秒杀券已抢光，可以看看这家店的其他普通优惠券。"
+            if code == "SECKILL_DUPLICATE":
+                return "你已经参与过这张秒杀券的抢购，每人限购一单。"
+            return f"秒杀未受理（{msg or code}），请稍后再试或选择其他活动。"
+        if tool == "get_order_result":
+            if ok and isinstance(data, dict):
+                status_text = data.get("statusText") or data.get("status") or "未知"
+                order_id = data.get("orderId")
+                extra = f"，订单号 {order_id}" if order_id else ""
+                return f"当前状态：{status_text}{extra}。"
+            return f"未能查到该订单结果（{msg or code}），请核对请求单号。"
+        if tool == "update_preference":
+            if ok and isinstance(data, dict):
+                tags = [t.get("tag") for t in (data.get("tags") or []) if isinstance(t, dict) and t.get("tag")]
+                joined = "、".join(tags[:5])
+                return f"已记住你的偏好（当前偏好：{joined}），后续推荐会优先参考。"
+            return "暂时没能保存你的偏好，请稍后再试。"
+        if not ok or not isinstance(data, dict):
             continue
-        if result.get("tool") == "search_shops":
+        if tool == "search_shops":
             items = data.get("items") or []
             if items:
                 parts = []
