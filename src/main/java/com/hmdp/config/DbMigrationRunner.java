@@ -57,7 +57,9 @@ public class DbMigrationRunner implements InitializingBean {
 
         org.springframework.core.io.Resource[] scripts =
                 new PathMatchingResourcePatternResolver().getResources(MIGRATION_PATTERN);
-        Arrays.sort(scripts, Comparator.comparing(r -> r.getFilename() == null ? "" : r.getFilename()));
+        // M7-07：按版本号数字自然排序，确保 V10 排在 V9 之后而非 V1 之后
+        Arrays.sort(scripts, Comparator.comparingInt(this::versionNumber)
+                .thenComparing(r -> r.getFilename() == null ? "" : r.getFilename()));
 
         for (org.springframework.core.io.Resource script : scripts) {
             String version = versionOf(script);
@@ -82,6 +84,13 @@ public class DbMigrationRunner implements InitializingBean {
      * 允许上一次启动在部分 DDL 成功后中断的数据库直接续跑。
      */
     private void executeScript(Connection connection, org.springframework.core.io.Resource resource) throws Exception {
+        // 兼容 MySQL 8.0 严格模式：原始课程表 tb_seckill_voucher 含 DEFAULT '0000-00-00 00:00:00'，
+        // 执行 ALTER TABLE 迁移时需在当前迁移会话临时放宽 NO_ZERO_DATE
+        try (Statement modeStmt = connection.createStatement()) {
+            modeStmt.execute("SET SESSION sql_mode = ''");
+        } catch (SQLException ignored) {
+            // 非 MySQL 数据库或无权限时忽略
+        }
         String scriptText = StreamUtils.copyToString(resource.getInputStream(), StandardCharsets.UTF_8);
         // 本项目迁移脚本只用整行 -- 注释；先剔除注释行，避免注释中的分号干扰切分
         String withoutComments = Arrays.stream(scriptText.split("\\R"))
@@ -97,8 +106,8 @@ public class DbMigrationRunner implements InitializingBean {
             try (Statement jdbcStatement = connection.createStatement()) {
                 jdbcStatement.execute(sql);
             } catch (SQLException e) {
-                if (isBenignDuplicate(e)) {
-                    log.warn("迁移语句跳过（结构已存在）：{}", firstLine(sql));
+                if (isBenignDuplicate(e, sql)) {
+                    log.warn("迁移语句跳过（结构已存在或可选索引表不存在）：{}", firstLine(sql));
                 } else {
                     throw e;
                 }
@@ -106,10 +115,15 @@ public class DbMigrationRunner implements InitializingBean {
         }
     }
 
-    private boolean isBenignDuplicate(SQLException e) {
+    private boolean isBenignDuplicate(SQLException e, String sql) {
         int code = e.getErrorCode();
         // 1050 表已存在；1060 列已存在；1061 索引已存在
-        return code == 1050 || code == 1060 || code == 1061;
+        if (code == 1050 || code == 1060 || code == 1061) {
+            return true;
+        }
+        // 1146 表不存在：对仅做索引优化的 ALTER TABLE ... ADD INDEX 语句在精简测试库（如 hmdp_it）中容忍跳过
+        String upper = sql == null ? "" : sql.toUpperCase();
+        return code == 1146 && upper.startsWith("ALTER TABLE") && upper.contains("ADD INDEX");
     }
 
     private String firstLine(String sql) {
@@ -123,6 +137,22 @@ public class DbMigrationRunner implements InitializingBean {
             return null;
         }
         return filename.substring(0, filename.length() - ".sql".length());
+    }
+
+    private int versionNumber(org.springframework.core.io.Resource script) {
+        String filename = script.getFilename();
+        if (filename == null || !filename.startsWith("V")) {
+            return Integer.MAX_VALUE;
+        }
+        int sep = filename.indexOf("__");
+        if (sep <= 1) {
+            return Integer.MAX_VALUE;
+        }
+        try {
+            return Integer.parseInt(filename.substring(1, sep));
+        } catch (NumberFormatException e) {
+            return Integer.MAX_VALUE;
+        }
     }
 
     private boolean isApplied(JdbcTemplate jdbc, String version) {

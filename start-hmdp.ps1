@@ -487,7 +487,8 @@ if ($SkipPython) {
     }
 
     Start-Process -FilePath $Py -ArgumentList @(
-        "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "$AgentPort", "--log-level", "info"
+        "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "$AgentPort",
+        "--log-level", "info", "--backlog", "2048", "--limit-concurrency", "256"
     ) -WorkingDirectory $AgentDir -WindowStyle Hidden -RedirectStandardOutput $AgentLog -RedirectStandardError $AgentErr
 
     $agentOk = $false

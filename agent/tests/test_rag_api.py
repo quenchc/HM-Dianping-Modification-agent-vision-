@@ -22,9 +22,16 @@ class FakeChatService:
 
 
 class FakeRag:
+    class _FakeRetriever:
+        last_mode = "hybrid"
+
+        async def retrieve(self, query, filters=None, top_k=6):
+            return [{"id": "p1", "score": 0.91, "source": "qdrant", "payload": {"title": "蜀香园"}}]
+
     def __init__(self) -> None:
         self.synced: list[dict] = []
         self.rebuilt = 0
+        self.retriever = self._FakeRetriever()
 
     async def sync(self, doc_type, source_id, op, token, *, trace_id=""):
         self.synced.append(
@@ -113,3 +120,22 @@ def test_stats_is_read_only():
         response = client.get("/internal/rag/stats")
     assert response.status_code == 200
     assert response.json()["data"]["points"] == 3
+
+
+def test_rag_query_requires_hmac_and_returns_docs():
+    client, _, _ = make_client()
+    body = json.dumps({"query": "蜀香园招牌菜", "topK": 5}).encode()
+    with client:
+        r401 = client.post("/internal/rag/query", content=body, headers={"Content-Type": "application/json"})
+        assert r401.status_code == 401
+
+        empty = json.dumps({"query": "   "}).encode()
+        r400 = client.post("/internal/rag/query", content=empty, headers=headers("/internal/rag/query", empty, "rag-q-400"))
+        assert r400.status_code == 400
+
+        r200 = client.post("/internal/rag/query", content=body, headers=headers("/internal/rag/query", body, "rag-q-200"))
+        assert r200.status_code == 200
+        data = r200.json()
+        assert data["mode"] == "hybrid"
+        assert data["count"] == 1
+        assert data["items"][0]["title"] == "蜀香园"

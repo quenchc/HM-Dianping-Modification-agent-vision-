@@ -2,6 +2,8 @@ package com.hmdp.seckill;
 
 import cn.hutool.core.io.resource.ResourceUtil;
 import com.hmdp.entity.SeckillRequest;
+import org.springframework.data.redis.connection.StringRedisConnection;
+import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.data.redis.core.script.RedisScript;
@@ -53,6 +55,28 @@ public class SeckillCacheService {
         String key = requestKey(requestId);
         stringRedisTemplate.opsForHash().putAll(key, fields);
         stringRedisTemplate.expire(key, SECKILL_REQUEST_TTL_MINUTES, TimeUnit.MINUTES);
+    }
+
+    /**
+     * M7-07：用 Redis Pipeline 将 saveQueued(HMSET + EXPIRE) 与 bindRequest(SETEX) 合并为 1 次网络往返，
+     * 降低高并发秒杀接单路径的 Redis RTT 与连接占用。
+     */
+    public void saveQueuedAndBind(String requestId, Long userId, Long voucherId) {
+        String reqKey = requestKey(requestId);
+        String mapKey = reqMapKey(userId, voucherId);
+        long reqTtlSeconds = TimeUnit.MINUTES.toSeconds(SECKILL_REQUEST_TTL_MINUTES);
+        long mapTtlSeconds = TimeUnit.MINUTES.toSeconds(SECKILL_REQMAP_TTL_MINUTES);
+        Map<String, String> fields = new HashMap<>(4);
+        fields.put(F_STATUS, SeckillRequestStatus.QUEUED.name());
+        fields.put(F_USER_ID, String.valueOf(userId));
+        fields.put(F_VOUCHER_ID, String.valueOf(voucherId));
+        stringRedisTemplate.executePipelined((RedisCallback<Object>) connection -> {
+            StringRedisConnection strConn = (StringRedisConnection) connection;
+            strConn.hMSet(reqKey, fields);
+            strConn.expire(reqKey, reqTtlSeconds);
+            strConn.setEx(mapKey, mapTtlSeconds, requestId);
+            return null;
+        });
     }
 
     public void markSendingUnknown(String requestId) {

@@ -15,6 +15,7 @@ import re
 import threading
 from collections import Counter
 from collections.abc import Iterable
+from functools import lru_cache
 from pathlib import Path
 
 import jieba
@@ -32,10 +33,8 @@ _STOPWORDS = set(
 _HASH_SIZE = 1 << 32
 
 
-def tokenize(text: str) -> list[str]:
-    """中文走 jieba，英文/数字保留；过滤停用词与单字噪声。"""
-    if not text:
-        return []
+@lru_cache(maxsize=4096)
+def _tokenize_cached(text: str) -> tuple[str, ...]:
     tokens: list[str] = []
     for raw in jieba.lcut(text.lower()):
         for piece in _TOKEN.findall(raw):
@@ -47,7 +46,14 @@ def tokenize(text: str) -> list[str]:
             if len(piece) > 24:
                 continue
             tokens.append(piece)
-    return tokens
+    return tuple(tokens)
+
+
+def tokenize(text: str) -> list[str]:
+    """中文走 jieba，英文/数字保留；过滤停用词与单字噪声（M7-07：LRU 缓存热查询分词结果）。"""
+    if not text:
+        return []
+    return list(_tokenize_cached(text))
 
 
 def term_id(term: str) -> int:
@@ -71,6 +77,7 @@ class Bm25Encoder:
         self.doc_count = 0
         self.total_length = 0
         self.doc_freq: Counter[str] = Counter()
+        self.observed_since_fit = 0
         self._lock = threading.Lock()
 
     @property
@@ -78,14 +85,16 @@ class Bm25Encoder:
         return self.total_length / self.doc_count if self.doc_count else 1.0
 
     def fit(self, texts: Iterable[str]) -> Bm25Encoder:
-        self.doc_count = 0
-        self.total_length = 0
-        self.doc_freq.clear()
+        with self._lock:
+            self.doc_count = 0
+            self.total_length = 0
+            self.doc_freq.clear()
+            self.observed_since_fit = 0
         for text in texts:
-            self.observe(text)
+            self.observe(text, count_drift=False)
         return self
 
-    def observe(self, text: str) -> None:
+    def observe(self, text: str, *, count_drift: bool = True) -> None:
         tokens = tokenize(text)
         if not tokens:
             return
@@ -94,6 +103,11 @@ class Bm25Encoder:
             self.total_length += len(tokens)
             for term in set(tokens):
                 self.doc_freq[term] += 1
+            if count_drift:
+                self.observed_since_fit += 1
+
+    def needs_rebalance(self, threshold: int) -> bool:
+        return threshold > 0 and self.observed_since_fit >= threshold
 
     def idf(self, term: str) -> float:
         n = max(self.doc_count, 1)

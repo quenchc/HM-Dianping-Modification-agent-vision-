@@ -110,8 +110,7 @@ class VoucherOrderServiceImplTest {
         assertEquals(202, result.getHttpStatus());
         assertEquals("QUEUED", result.getStatus());
         verify(requestService).createQueued(anyString(), eq(1L), eq(100L));
-        verify(cacheService).saveQueued(anyString(), eq(1L), eq(100L));
-        verify(cacheService).bindRequest(eq(1L), eq(100L), anyString());
+        verify(cacheService).saveQueuedAndBind(anyString(), eq(1L), eq(100L));
         verify(cacheService, never()).compensateOnce(anyString(), anyLong(), anyLong());
     }
 

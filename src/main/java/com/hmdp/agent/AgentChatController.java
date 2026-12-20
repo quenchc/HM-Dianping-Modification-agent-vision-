@@ -23,6 +23,7 @@ import com.hmdp.mq.support.TraceContext;
 import com.hmdp.profile.UserPreferenceService;
 import com.hmdp.utils.UserHolder;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -100,6 +101,9 @@ public class AgentChatController {
     @Resource(name = "agentSseExecutor")
     private Executor agentSseExecutor;
 
+    @Autowired(required = false)
+    private AgentMetrics agentMetrics;
+
     @PostMapping(value = "/chat", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter chat(@Valid @RequestBody AgentChatRequest body) throws IOException {
         UserDTO user = requireUser();
@@ -140,7 +144,7 @@ public class AgentChatController {
             request.setDelegationToken(issued.getToken());
 
             Flux<AgentStreamEvent> stream = agentBffService.streamChat(userId, sessionId, issued, traceId, request);
-            return relaySse(emitter, userId, sessionId, traceId, messageId, lockToken, stream);
+            return relaySse("chat", emitter, userId, sessionId, traceId, messageId, lockToken, stream);
         } catch (IOException | RuntimeException e) {
             quotaService.releaseSessionLock(sessionId, lockToken);
             throw e;
@@ -179,6 +183,9 @@ public class AgentChatController {
             agentAuditService.recordWriteConfirmation(
                     traceId, userId, sessionId, pending.getActionId(),
                     pending.getTool(), pending.getSummary(), approved, confirmedAt);
+            if (agentMetrics != null) {
+                agentMetrics.recordConfirmStage(approved ? "approved" : "rejected");
+            }
 
             List<String> scopes = approved
                     ? Arrays.asList(DelegationTokenService.SCOPE_READ, DelegationTokenService.SCOPE_WRITE)
@@ -196,7 +203,13 @@ public class AgentChatController {
 
             SseEmitter emitter = new SseEmitter(SSE_TIMEOUT_MS);
             Flux<AgentStreamEvent> stream = agentBffService.streamResume(userId, sessionId, issued, traceId, request);
-            return relaySse(emitter, userId, sessionId, traceId, messageId, lockToken, stream);
+            return relaySse("resume", emitter, userId, sessionId, traceId, messageId, lockToken, stream);
+        } catch (AgentActionException e) {
+            if (agentMetrics != null) {
+                agentMetrics.recordConfirmStage(e.getHttpStatus() == 410 ? "expired" : "conflict");
+            }
+            quotaService.releaseSessionLock(sessionId, lockToken);
+            throw e;
         } catch (IOException | RuntimeException e) {
             quotaService.releaseSessionLock(sessionId, lockToken);
             throw e;
@@ -290,9 +303,10 @@ public class AgentChatController {
         return Result.ok();
     }
 
-    private SseEmitter relaySse(SseEmitter emitter, Long userId, String sessionId,
+    private SseEmitter relaySse(String endpoint, SseEmitter emitter, Long userId, String sessionId,
                                 String traceId, String messageId, String lockToken,
                                 Flux<AgentStreamEvent> stream) throws IOException {
+        long startedAt = System.currentTimeMillis();
         sendEvent(emitter, "meta", meta(traceId, sessionId, messageId));
 
         StringBuilder answer = new StringBuilder();
@@ -312,6 +326,10 @@ public class AgentChatController {
                 return;
             }
             releaseAll.run();
+            if (agentMetrics != null) {
+                agentMetrics.recordChatRequest(endpoint, "ok");
+                agentMetrics.recordChatDuration(endpoint, System.currentTimeMillis() - startedAt);
+            }
             String content = answer.toString();
             JsonNode usage = usageRef.get();
             String finishReason = finishReasonRef.get();
@@ -321,9 +339,12 @@ public class AgentChatController {
                     Integer tokenIn = usage != null && usage.has("input") ? usage.get("input").asInt() : null;
                     Integer tokenOut = usage != null && usage.has("output") ? usage.get("output").asInt() : null;
                     if (tokenIn != null || tokenOut != null) {
-                        quotaService.recordTokenUsage(userId,
-                                tokenIn == null ? 0 : tokenIn,
-                                tokenOut == null ? 0 : tokenOut);
+                        int inVal = tokenIn == null ? 0 : tokenIn;
+                        int outVal = tokenOut == null ? 0 : tokenOut;
+                        quotaService.recordTokenUsage(userId, inVal, outVal);
+                        if (agentMetrics != null) {
+                            agentMetrics.recordTokens(inVal, outVal);
+                        }
                     }
                     if (!content.isEmpty()) {
                         sessionService.saveAssistantMessage(
@@ -345,6 +366,10 @@ public class AgentChatController {
                 return;
             }
             releaseAll.run();
+            if (agentMetrics != null) {
+                agentMetrics.recordChatRequest(endpoint, "error");
+                agentMetrics.recordChatDuration(endpoint, System.currentTimeMillis() - startedAt);
+            }
             String content = answer.toString();
             agentSseExecutor.execute(() -> {
                 try {
@@ -422,6 +447,9 @@ public class AgentChatController {
                 String summary = data.path("summary").asText("");
                 int expiresIn = data.path("expiresIn").asInt(120);
                 pendingActionService.register(actionId, userId, sessionId, tool, summary, expiresIn);
+                if (agentMetrics != null) {
+                    agentMetrics.recordConfirmStage("shown");
+                }
                 finishReasonRef.set("need_confirm");
             }
             if ("sources".equals(event.getEvent())) {

@@ -29,6 +29,8 @@
 
     <!-- 第三方依赖保持 INFO，避免 trace 级别的噪音 -->
     <logger name="org.apache.rocketmq" level="INFO"/>
+    <!-- M7-06/07 安全与性能加固：禁止 MyBatis mapper 在 DEBUG 下将明文手机号(PII)等 SQL 参数写入日志，并降低同步 I/O 开销 -->
+    <logger name="com.hmdp.mapper" level="INFO"/>
     <logger name="com.hmdp" level="DEBUG"/>
 
     <root level="INFO">

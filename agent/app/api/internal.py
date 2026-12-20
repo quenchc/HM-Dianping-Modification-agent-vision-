@@ -122,6 +122,60 @@ async def rag_rebuild(request: Request) -> JSONResponse:
         )
 
 
+@router.post("/rag/query")
+async def rag_query(request: Request) -> JSONResponse:
+    """M7-04/05：内网 HMAC 保护的纯 RAG 检索接口，用于 50 QPS 检索压测与降级验证。"""
+    import time
+
+    try:
+        payload = await _verify(request)
+        rag = request.app.state.rag_service
+        if rag is None:
+            return JSONResponse(
+                status_code=503,
+                content={"code": "RAG_DISABLED", "message": "RAG 未启用"},
+            )
+        query = str(payload.get("query") or "").strip()
+        if not query:
+            return JSONResponse(
+                status_code=400,
+                content={"code": "INVALID_ARGUMENT", "message": "query 不能为空"},
+            )
+        top_k = int(payload.get("topK") or 6)
+        filters = payload.get("filters") if isinstance(payload.get("filters"), dict) else None
+        started = time.perf_counter()
+        docs = await rag.retriever.retrieve(query, filters=filters, top_k=max(1, min(top_k, 20)))
+        latency_ms = round((time.perf_counter() - started) * 1000, 2)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "ok",
+                "mode": rag.retriever.last_mode,
+                "count": len(docs),
+                "latencyMs": latency_ms,
+                "items": [
+                    {
+                        "id": d.get("id"),
+                        "score": d.get("score"),
+                        "source": d.get("source"),
+                        "title": (d.get("payload") or {}).get("title"),
+                    }
+                    for d in docs
+                ],
+            },
+        )
+    except HmacError as exc:
+        return JSONResponse(
+            status_code=exc.http_status, content={"code": exc.code, "message": exc.message}
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.error("rag_query_failed", error=exc.__class__.__name__, detail=str(exc)[:300])
+        return JSONResponse(
+            status_code=503,
+            content={"code": "RAG_QUERY_FAILED", "message": f"检索失败：{exc.__class__.__name__}"},
+        )
+
+
 @router.get("/rag/stats")
 async def rag_stats(request: Request) -> JSONResponse:
     rag = request.app.state.rag_service

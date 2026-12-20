@@ -18,6 +18,8 @@ import structlog
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 
+from .metrics import get_metrics
+
 TRACE_HEADER = "X-Trace-Id"
 _SAFE_TRACE_ID = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
 _logger = structlog.get_logger("http")
@@ -38,6 +40,9 @@ def configure_logging(level: str = "INFO") -> None:
         stream=sys.stdout,
         level=getattr(logging, level.upper(), logging.INFO),
     )
+    # M7-07：屏蔽 httpx/httpcore 每条请求同步 INFO 日志噪音，降低高并发 I/O 开销
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     structlog.configure(
         processors=[
             structlog.contextvars.merge_contextvars,
@@ -64,12 +69,20 @@ class TraceIdMiddleware(BaseHTTPMiddleware):
 
         started = time.perf_counter()
         response = await call_next(request)
+        duration_ms = round((time.perf_counter() - started) * 1000, 1)
+        get_metrics().record_http(
+            request.method,
+            request.url.path,
+            response.status_code,
+            duration_ms,
+            trace_id=trace_id,
+        )
         _logger.info(
             "http_request",
             method=request.method,
             path=request.url.path,
             status=response.status_code,
-            duration_ms=round((time.perf_counter() - started) * 1000, 1),
+            duration_ms=duration_ms,
         )
         response.headers[TRACE_HEADER] = trace_id
         return response

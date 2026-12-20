@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 
 import structlog
@@ -28,6 +29,9 @@ class QdrantKnowledgeStore:
         self._settings = settings
         self._client: AsyncQdrantClient | None = None
         self._lock = asyncio.Lock()
+        self._cached_collection: str | None = None
+        self._cached_collection_at: float = 0.0
+        self._alias_cache_ttl = 30.0
 
     async def client(self) -> AsyncQdrantClient:
         if self._client is not None:
@@ -105,20 +109,31 @@ class QdrantKnowledgeStore:
                 continue
 
     async def active_collection(self) -> str:
-        """优先解析别名；别名不存在时回落到基础集合名。"""
+        """优先解析别名（M7-07：30s 内存缓存，避免 50 QPS 检索每次多发一次 /aliases）；别名不存在时回落基础集合名。"""
+        now = time.monotonic()
+        if (
+            self._settings.qdrant_mode != "local"
+            and self._cached_collection is not None
+            and (now - self._cached_collection_at) < self._alias_cache_ttl
+        ):
+            return self._cached_collection
         alias = self._settings.qdrant_collection
+        resolved = self._settings.qdrant_collection_base
         try:
             client = await self.client()
             aliases = await client.get_aliases()
             for item in aliases.aliases:
                 if item.alias_name == alias:
-                    return item.collection_name
+                    resolved = item.collection_name
+                    break
         except Exception:  # noqa: BLE001
             pass
-        return self._settings.qdrant_collection_base
+        self._cached_collection = resolved
+        self._cached_collection_at = now
+        return resolved
 
     async def switch_alias(self, collection: str, alias: str | None = None) -> None:
-        """原子切换别名：一次 update_collection_aliases 请求内删旧建新。"""
+        """原子切换别名：一次 update_collection_aliases 请求内删旧建新，并立即刷新本地缓存。"""
         target_alias = alias or self._settings.qdrant_collection
         client = await self.client()
         operations: list[Any] = []
@@ -140,6 +155,8 @@ class QdrantKnowledgeStore:
             )
         )
         await client.update_collection_aliases(change_aliases_operations=operations)
+        self._cached_collection = collection
+        self._cached_collection_at = time.monotonic()
 
     async def upsert(self, points: list[dict[str, Any]], collection: str | None = None) -> int:
         if not points:
@@ -216,12 +233,18 @@ class QdrantKnowledgeStore:
     ) -> list[models.ScoredPoint]:
         target = collection or await self.active_collection()
         client = await self.client()
+        search_params = (
+            models.SearchParams(hnsw_ef=max(16, int(self._settings.qdrant_hnsw_ef)))
+            if self._settings.qdrant_mode != "local"
+            else None
+        )
         prefetch = [
             models.Prefetch(
                 query=dense,
                 using="dense",
                 limit=dense_limit,
                 filter=query_filter,
+                params=search_params,
             ),
             models.Prefetch(
                 query=models.SparseVector(
@@ -255,6 +278,11 @@ class QdrantKnowledgeStore:
     ) -> list[models.ScoredPoint]:
         target = collection or await self.active_collection()
         client = await self.client()
+        search_params = (
+            models.SearchParams(hnsw_ef=max(16, int(self._settings.qdrant_hnsw_ef)))
+            if self._settings.qdrant_mode != "local"
+            else None
+        )
         try:
             response = await client.query_points(
                 collection_name=target,
@@ -262,6 +290,7 @@ class QdrantKnowledgeStore:
                 using="dense",
                 query_filter=query_filter,
                 limit=limit,
+                search_params=search_params,
                 with_payload=True,
             )
             return list(response.points)

@@ -8,6 +8,7 @@ Qdrant 不可用或超时 → 本地关键词索引兜底，明确标记 source=
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 
 import structlog
@@ -16,6 +17,7 @@ from qdrant_client import models
 from ..clients.embedding import EmbeddingProvider
 from ..clients.qdrant import QdrantKnowledgeStore
 from ..config import Settings
+from ..observability.metrics import get_metrics
 from .keyword_index import KeywordIndex
 from .rerank import RerankProvider
 from .sparse import Bm25Encoder, encode_sparse
@@ -57,6 +59,7 @@ class RagRetriever:
             return []
         limit = top_k or self._settings.rag_top_k
         query_filter, normalized = self.build_filter(filters or {})
+        started = time.perf_counter()
         try:
             dense = (await self._embedder.embed([query], text_type="query"))[0]
             sparse = encode_sparse(self._encoder.encode_query(query))
@@ -79,15 +82,22 @@ class RagRetriever:
             ]
             if not docs:
                 self.last_mode = "qdrant-empty"
+                get_metrics().record_rag("qdrant-empty", (time.perf_counter() - started) * 1000)
                 return []
             reranked = await self._rerank(query, docs, limit, normalized)
             self.last_mode = "hybrid"
+            get_metrics().record_rag("hybrid", (time.perf_counter() - started) * 1000)
             return reranked
         except Exception as exc:  # noqa: BLE001 - 任何检索故障都走回落
             if isinstance(exc, asyncio.CancelledError | KeyboardInterrupt):
                 raise
             logger.warning("rag_qdrant_fallback", error=exc.__class__.__name__, detail=str(exc)[:200])
             self.last_mode = "keyword-fallback"
+            get_metrics().record_rag(
+                "keyword-fallback",
+                (time.perf_counter() - started) * 1000,
+                qdrant_failed=True,
+            )
             results = self._keyword.search(
                 query,
                 limit=self._settings.rag_fusion_limit,

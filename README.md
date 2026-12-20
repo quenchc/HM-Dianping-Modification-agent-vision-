@@ -10,7 +10,7 @@
 ![Python](https://img.shields.io/badge/Python-3.11%2B%20%7C%20FastAPI%20%2B%20LangGraph-blue)
 ![RocketMQ](https://img.shields.io/badge/RocketMQ-5.3.1-red)
 ![Qdrant](https://img.shields.io/badge/Qdrant-1.12.4-purple)
-![Progress](https://img.shields.io/badge/Progress-M0--M6%20Done%20(7%2F9%20Milestones)-brightgreen)
+![Progress](https://img.shields.io/badge/Progress-M0--M7%20Done%20(8%2F9%20Milestones)-brightgreen)
 
 ---
 
@@ -30,9 +30,9 @@
 
 ## 📍 项目当前进度（持续更新）
 
-> **最新更新**：`2026-12-16` ｜ **当前阶段**：**M0–M6 已全部完成并通过真机门禁验收（含 M1 G1-B 五类业务事件闭环签字），即将开启 M7（加固与验证）**
+> **最新更新**：`2026-12-20` ｜ **当前阶段**：**M0–M7 已全部完成并通过真机门禁验收（Gate G7 正式签字），仅剩 M8（交付材料）收官**
 >
-> **总体进度**：计划总计 **93** 项任务（9 个里程碑 M0–M8），已完成真机门禁勾选 **80 / 93（86.0%）**，前 7 个里程碑（M0–M6）已全部闭环并通过真机证据签字。
+> **总体进度**：计划总计 **93** 项任务（9 个里程碑 M0–M8），已完成真机门禁勾选 **88 / 93（94.6%）**，前 8 个里程碑（M0–M7）已全部闭环并通过真机证据签字。
 >
 > 📌 **进度公开承诺**：后续每完成一个里程碑（M6 / M7 / M8）或重要节点，都将同步更新本 README 的进度看板与底部更新日志。
 
@@ -45,7 +45,7 @@
 | **M4** | Agent 基础服务 | ✅ 已完成 | 16/16 | **G4 通过**：Mock & DeepSeek 真机均 **17/17 PASS**；20 题回归 **20/20**，工具成功率 **1.0**，首字 P95 **492ms*** | [报告](docs/M4-execution-report.md) · [决策](docs/decisions/M4-decisions.md) · [证据汇总](docs/evidence/m4-summary.md) |
 | **M5** | RAG 检索与引用 | ✅ 已完成 | 13/13 | **G5 通过（链路）**：`verify-m5.ps1` **28/28 PASS**；30s 内容变更同步、别名重建回滚；mock 评测 Recall@5 **0.9792** / P95 **15.28ms*** | [报告](docs/M5-execution-report.md) · [决策](docs/decisions/M5-decisions.md) · [证据汇总](docs/evidence/m5-summary.md) |
 | **M6** | 记忆与写操作 | ✅ 已完成 | 11/11 | **G6 & G1-B 通过**：真机 `verify-m6.ps1`（真实 DeepSeek `llm=real`）**27/27 PASS**；行为画像消费与 30 天衰减、领券/秒杀 `interrupt()` 确认流（403/409/410/拒绝）、`traceId` 全链写审计、配额限流 429 与 fail-closed、5 卡片聊天页、隐私清理；Java **138** / Python **96** | [报告](docs/M6-execution-report.md) · [决策](docs/decisions/M6-decisions.md) · [证据汇总](docs/evidence/m6-summary.md) |
-| **M7** | 加固与验证 | ⬜ 规划中 | 0/8 | 单测/集成/契约测试补全、秒杀/SSE/RAG 混合压测与调优、F1–F10 故障注入演练、安全自查、可观测性看板 | 详见 [project-plan.md](docs/project-plan.md) §9 |
+| **M7** | 加固与验证 | ✅ 已完成 | 8/8 | **G7 通过**：Java **155**（核心覆盖 **70.4%**）/ Python **115**（**80%**）；一键集成测试 **4/4 PASS**（含 RocketMQ `MqReliabilityIT` 5/5）；共享 Schema 双向契约 **6/6**；秒杀 2,000 并发 100/100 零超卖（吞吐翻倍至 872–1,087 req/s）、SSE 100/100 无截断、RAG 50 QPS **P95=242.5ms**；**F1–F10 10/10 PASS**；安全自查 0 FAIL + Redis HMAC nonce + 统一可观测告警看板 | [报告](docs/M7-execution-report.md) · [决策](docs/decisions/M7-decisions.md) · [证据汇总](docs/evidence/m7-summary.md) |
 | **M8** | 交付材料 | ⬜ 规划中 | 0/5 | 5 分钟稳定演示脚本、架构讲解稿、32+ 题面试问答手册、干净环境重建指南、已知边界清单 | 详见 [project-plan.md](docs/project-plan.md) §10 |
 
 > **\*指标口径透明说明（面试务必主动交代）**：
@@ -228,11 +228,15 @@ curl http://127.0.0.1:6333/collections
 # 运行 Java 单元测试（138 项）
 mvn test
 
-# 运行 Python 单元测试（96 项）
+# 运行 Python 单元测试（115 项，语句覆盖 80%）
 cd agent; pytest -q
 
-# 运行各阶段自动化验收脚本（示例：M6 记忆与写操作全链路验收）
-powershell -ExecutionPolicy Bypass -File .\scripts\verify-m6.ps1
+# 运行各阶段自动化验收脚本（示例：M7 集成 / 压测 / F1-F10 故障演练 / 安全自查 / 观测看板）
+powershell -ExecutionPolicy Bypass -File .\scripts\run-m7-it.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\load-m7-suite.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\fault-m7-suite.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\security-audit-m7.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\check-observability.ps1
 ```
 
 ---
@@ -241,12 +245,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\verify-m6.ps1
 
 1. **先看全局**：[docs/backend-agent-design.md](docs/backend-agent-design.md) — 围绕“为什么这样设计、哪里会坏、坏了怎么办”展开，每章附面试口述提纲。
 2. **再看拆解**：[docs/project-plan.md](docs/project-plan.md) — 查看 93 项任务的依赖图、关键路径与 Gate 验收标准。
-3. **对照复盘**：阅读 `docs/M0-execution-report.md` 至 `docs/M6-execution-report.md` 以及 `docs/decisions/`，重点看真机踩坑（如令牌桶时间戳 bug、`updateById` 覆盖 `ON UPDATE`、代理劫持回环、JDK 25 注解处理、LangGraph `interrupt()` 恢复 `traceId` 漂移与 WinNAT 端口保留等）与取舍权衡。
+3. **对照复盘**：阅读 `docs/M0-execution-report.md` 至 `docs/M7-execution-report.md` 以及 `docs/decisions/`，重点看真机踩坑（如令牌桶时间戳 bug、`updateById` 覆盖 `ON UPDATE`、代理劫持回环、JDK 25 注解处理、LangGraph `interrupt()` 恢复 `traceId` 漂移、Java↔Python 双向探活风暴、F3 `RemotingConnectException` 三态分类偏差与 MyBatis DEBUG 日志 PII 泄露等）与取舍权衡。
 
 ---
 
 ## 📝 更新日志（Changelog）
 
+- **2026-12-20（M7 完成 · G7 通过）**：完成 M7-01 ~ M7-08 全部加固与真机验证：Java **155** 单测（JaCoCo 0.8.14 核心模块行覆盖 **70.4%**）、Python **115** 单测（覆盖 **80%**）；一键集成测试 `run-m7-it.ps1` **4/4 PASS**（含真机 RocketMQ `MqReliabilityIT` 5/5）；共享 JSON Schema 双向契约 **6/6**；秒杀/SSE/RAG 压测零失败（秒杀吞吐翻倍至 872–1,087 req/s、RAG 50 QPS P95 降至 **242.5ms**、100 并发 SSE 100/100 无截断）；**F1–F10 故障演练 10/10 PASS**；安全自查 0 FAIL + Redis HMAC nonce 多实例防重放 + 根治 MyBatis PII 日志 + 统一可观测与告警看板验证。
 - **2026-12-16（M6 完成 · G6 & G1-B 通过）**：完成 M6-01 ~ M6-11 与 M1 G1-B 收尾（行为画像 `BehaviorConsumer` 与 30 天衰减、领券/秒杀写工具、LangGraph `interrupt()` + `/agent/chat/resume` 双重确认防线、配额限流与写操作 fail-closed、`AuditConsumer` 与 90 天写审计、完整 5 卡片聊天页与隐私清理）；真机 `verify-m6.ps1`（真实 DeepSeek + RocketMQ）**27/27 PASS**，Java **138** / Python **96** 单测全过。
 - **2026-12-16**：上线 GitHub 仓库首页说明与实时进度看板，归档 M0–M5 全量源码、文档与证据。
 - **2026-12-09（M5 完成 · `c330b3d`）**：完成 RAG 混合检索（Qdrant dense+sparse RRF + 重排 + `[n]` 引用）、`CONTENT_CHANGED` 30s 增量同步、零停机别名重建/回滚与 60 题评测集；真机 `verify-m5.ps1` 28/28 PASS，G5 链路门禁通过。
@@ -255,4 +260,4 @@ powershell -ExecutionPolicy Bypass -File .\scripts\verify-m6.ps1
 - **2026-11-11（M0 完成 · `42d81d5`）**：完成工程基线、Docker Compose 基础设施、配置/密钥外部化与全链路 `traceId`（G0 11/11 PASS）。
 - **Baseline（`23c96da` / `4379075`）**：原黑马点评（城觅）Java 业务基线与五大能力完善。
 
-> ⏭️ **下一阶段计划**：**M7（加固与验证）** — 单测/集成/契约测试补全、秒杀/SSE/RAG 混合压测与调优、F1–F10 故障注入演练、安全自查与可观测性看板。
+> ⏭️ **下一阶段计划**：**M8（交付材料）** — 5 分钟稳定演示与数据重置脚本、架构三图与 10 分钟口述讲解稿、32+ 题面试问答手册、干净环境重建指南与已知边界清单。

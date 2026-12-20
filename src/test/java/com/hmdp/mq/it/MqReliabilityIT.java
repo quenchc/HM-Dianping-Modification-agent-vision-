@@ -156,6 +156,8 @@ class MqReliabilityIT {
         }
         Class.forName("com.mysql.jdbc.Driver");
         try (java.sql.Connection connection = java.sql.DriverManager.getConnection(url, user, password)) {
+            // 兼容 MySQL 8.0 默认 NO_ZERO_DATE 严格模式（原始课程表 hmdp.sql 含 DEFAULT '0000-00-00 00:00:00'）
+            connection.createStatement().execute("SET SESSION sql_mode = ''");
             ScriptUtils.executeSqlScript(connection, new ClassPathResource("db/hmdp.sql"));
             // 清掉 M1/M2 迁移产物与版本表，让 DbMigrationRunner 在干净基础表上重放
             connection.createStatement().execute("DROP TABLE IF EXISTS tb_seckill_request");

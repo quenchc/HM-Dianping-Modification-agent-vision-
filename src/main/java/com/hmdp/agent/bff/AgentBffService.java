@@ -64,7 +64,11 @@ public class AgentBffService {
     @Resource
     private DelegationTokenService delegationTokenService;
 
+    private static final long HEALTH_CACHE_TTL_MS = 3_000L;
+
     private WebClient webClient;
+    private volatile long lastHealthCheckMs = 0L;
+    private volatile boolean lastHealthStatus = false;
 
     @PostConstruct
     public void init() {
@@ -80,12 +84,31 @@ public class AgentBffService {
                 .build();
     }
 
-    /** 建立 SSE 前的快速探活；失败直接 503，避免先发 meta 再报错。 */
+    /**
+     * 建立 SSE 前的快速探活（M7-07 优化：3s 健康缓存 + 单飞探活 + 直连无代理 + shallow=1 避免 Java↔Python 双向互查风暴）。
+     */
     public boolean isHealthy() {
+        long now = System.currentTimeMillis();
+        if (lastHealthStatus && (now - lastHealthCheckMs) < HEALTH_CACHE_TTL_MS) {
+            return true;
+        }
+        synchronized (this) {
+            now = System.currentTimeMillis();
+            if (lastHealthStatus && (now - lastHealthCheckMs) < HEALTH_CACHE_TTL_MS) {
+                return true;
+            }
+            boolean ok = probeHealthOnce();
+            lastHealthStatus = ok;
+            lastHealthCheckMs = System.currentTimeMillis();
+            return ok;
+        }
+    }
+
+    private boolean probeHealthOnce() {
         java.net.HttpURLConnection connection = null;
         try {
-            String url = baseUrl.replaceAll("/+$", "") + "/health";
-            connection = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            String url = baseUrl.replaceAll("/+$", "") + "/health?shallow=1";
+            connection = (java.net.HttpURLConnection) new java.net.URL(url).openConnection(java.net.Proxy.NO_PROXY);
             connection.setConnectTimeout(1500);
             connection.setReadTimeout(1500);
             connection.setRequestMethod("GET");

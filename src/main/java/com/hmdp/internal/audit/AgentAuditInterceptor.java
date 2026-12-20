@@ -1,5 +1,6 @@
 package com.hmdp.internal.audit;
 
+import com.hmdp.agent.AgentMetrics;
 import com.hmdp.entity.AgentToolAudit;
 import com.hmdp.internal.auth.InternalPrincipal;
 import com.hmdp.mq.support.TraceContext;
@@ -26,13 +27,22 @@ public class AgentAuditInterceptor implements HandlerInterceptor {
     private final AgentAuditService auditService;
     private final AuditArgsSummarizer summarizer;
     private final ToolNameResolver toolNameResolver;
+    private final AgentMetrics agentMetrics;
 
     public AgentAuditInterceptor(AgentAuditService auditService,
                                  AuditArgsSummarizer summarizer,
                                  ToolNameResolver toolNameResolver) {
+        this(auditService, summarizer, toolNameResolver, null);
+    }
+
+    public AgentAuditInterceptor(AgentAuditService auditService,
+                                 AuditArgsSummarizer summarizer,
+                                 ToolNameResolver toolNameResolver,
+                                 AgentMetrics agentMetrics) {
         this.auditService = auditService;
         this.summarizer = summarizer;
         this.toolNameResolver = toolNameResolver;
+        this.agentMetrics = agentMetrics;
     }
 
     @Override
@@ -76,6 +86,10 @@ public class AgentAuditInterceptor implements HandlerInterceptor {
                 .setConfirmedAt(confirmedAt)
                 .setIsWrite(isWrite ? 1 : 0);
         auditService.record(audit);
+        if (agentMetrics != null) {
+            boolean ok = response.getStatus() < 400 && ex == null && "OK".equals(resultCode);
+            agentMetrics.recordToolCall(tool, ok, resultCode, Math.max(0L, latency));
+        }
     }
 
     static LocalDateTime parseConfirmedAt(String header) {

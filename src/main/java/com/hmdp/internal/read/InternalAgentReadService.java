@@ -174,8 +174,38 @@ public class InternalAgentReadService {
         }
         @SuppressWarnings("unchecked")
         List<Voucher> vouchers = (List<Voucher>) result.getData();
-        vouchers.forEach(this::fillSeckillFields);
+        fillSeckillFieldsBatch(vouchers);
         return vouchers;
+    }
+
+    /** M7-07：消除秒杀券扩展字段 N+1 查询，改为一次 listByIds 批量加载。 */
+    private void fillSeckillFieldsBatch(List<Voucher> vouchers) {
+        List<Long> seckillIds = vouchers.stream()
+                .filter(v -> v.getType() != null && v.getType() == 1 && v.getId() != null)
+                .map(Voucher::getId)
+                .distinct()
+                .collect(Collectors.toList());
+        if (seckillIds.isEmpty()) {
+            return;
+        }
+        List<com.hmdp.entity.SeckillVoucher> rows = seckillVoucherService.listByIds(seckillIds);
+        if (rows == null || rows.isEmpty()) {
+            return;
+        }
+        java.util.Map<Long, com.hmdp.entity.SeckillVoucher> byId = rows.stream()
+                .filter(r -> r != null && r.getVoucherId() != null)
+                .collect(Collectors.toMap(
+                        com.hmdp.entity.SeckillVoucher::getVoucherId, r -> r, (a, b) -> a));
+        for (Voucher voucher : vouchers) {
+            if (voucher.getType() != null && voucher.getType() == 1 && voucher.getId() != null) {
+                com.hmdp.entity.SeckillVoucher seckill = byId.get(voucher.getId());
+                if (seckill != null) {
+                    voucher.setStock(seckill.getStock());
+                    voucher.setBeginTime(seckill.getBeginTime());
+                    voucher.setEndTime(seckill.getEndTime());
+                }
+            }
+        }
     }
 
     private void fillSeckillFields(Voucher voucher) {

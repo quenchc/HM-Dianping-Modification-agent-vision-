@@ -72,6 +72,11 @@ class KeywordIndex:
     def count(self) -> int:
         return len(self._chunks)
 
+    def all_texts(self) -> list[str]:
+        """返回所有缓存块文本，用于 BM25 定期重算以消除增量 IDF 漂移（M7-07）。"""
+        with self._lock:
+            return [str(chunk.get("text") or "") for chunk in self._chunks.values() if chunk.get("text")]
+
     def search(
         self,
         query: str,

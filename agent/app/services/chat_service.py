@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
@@ -19,6 +20,7 @@ from ..domain import AgentEvent, ChatMeta, TokenUsage
 from ..graph.build import build_graph
 from ..graph.nodes import AgentNodes
 from ..graph.state import initial_state
+from ..observability.metrics import get_metrics
 from ..tools.registry import ToolRegistry
 from .events import QueueEventSink
 
@@ -216,6 +218,14 @@ class ChatService:
                 await sink.close()
 
         task = asyncio.create_task(run_graph())
+        started = time.perf_counter()
+        ttft_ms: float | None = None
+        tokens_in = 0
+        tokens_out = 0
+        ok = True
+        error_code: str | None = None
+        metrics = get_metrics()
+        metrics.sse_started()
         deadline = asyncio.get_running_loop().time() + self._settings.graph_max_wall_seconds
         try:
             while True:
@@ -226,15 +236,26 @@ class ChatService:
                 if item is None:
                     break
                 event, data = item
+                if event == "delta" and ttft_ms is None:
+                    ttft_ms = (time.perf_counter() - started) * 1000
+                if event == "tool_end":
+                    metrics.record_tool(str(data.get("tool") or "unknown"), bool(data.get("ok")))
                 if event == "done":
                     usage = data.get("usage") or {}
-                    total = int(usage.get("input", 0)) + int(usage.get("output", 0))
+                    tokens_in = int(usage.get("input", 0))
+                    tokens_out = int(usage.get("output", 0))
+                    total = tokens_in + tokens_out
                     if total > self._settings.graph_max_tokens:
                         logger.warning("agent_token_budget_exceeded", total=total)
+                if event == "error":
+                    ok = False
+                    error_code = str(data.get("code") or "AGENT_ERROR")
                 yield AgentEvent(event=event, data=data)
                 if event in ("done", "error"):
                     break
         except TimeoutError:
+            ok = False
+            error_code = "AGENT_TIMEOUT"
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
@@ -247,11 +268,22 @@ class ChatService:
                 },
             )
         except asyncio.CancelledError:
+            ok = False
+            error_code = "CLIENT_CANCELLED"
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
             raise
         finally:
+            metrics.sse_finished(
+                duration_ms=(time.perf_counter() - started) * 1000,
+                ttft_ms=ttft_ms,
+                ok=ok,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                trace_id=trace_id,
+                error_code=error_code,
+            )
             if not task.done():
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):

@@ -32,6 +32,8 @@ class JavaToolClient:
         connect_timeout_ms: int = 300,
         read_timeout_ms: int = 1500,
         max_retries: int = 1,
+        max_connections: int = 100,
+        max_keepalive_connections: int = 40,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
@@ -42,9 +44,14 @@ class JavaToolClient:
             write=read_timeout_ms / 1000,
             pool=read_timeout_ms / 1000,
         )
+        limits = httpx.Limits(
+            max_connections=max(10, max_connections),
+            max_keepalive_connections=max(5, max_keepalive_connections),
+        )
         self._client = httpx.AsyncClient(
             base_url=self._base_url,
             timeout=self._timeout,
+            limits=limits,
             transport=transport,
             trust_env=False,
         )

@@ -1,6 +1,7 @@
 package com.hmdp.config;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hmdp.agent.AgentMetrics;
 import com.hmdp.internal.audit.AgentAuditInterceptor;
 import com.hmdp.internal.audit.AgentAuditService;
 import com.hmdp.internal.audit.AuditArgsSummarizer;
@@ -39,8 +40,9 @@ public class InternalAgentConfig {
     @Bean
     public AgentAuditInterceptor agentAuditInterceptor(AgentAuditService auditService,
                                                        AuditArgsSummarizer summarizer,
-                                                       ToolNameResolver toolNameResolver) {
-        return new AgentAuditInterceptor(auditService, summarizer, toolNameResolver);
+                                                       ToolNameResolver toolNameResolver,
+                                                       AgentMetrics agentMetrics) {
+        return new AgentAuditInterceptor(auditService, summarizer, toolNameResolver, agentMetrics);
     }
 
     @Bean

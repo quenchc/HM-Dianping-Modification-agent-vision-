@@ -6,6 +6,7 @@ import com.hmdp.mq.event.EventType;
 import com.hmdp.mq.metrics.MqMetrics;
 import com.hmdp.mq.support.MqJsonCodec;
 import org.apache.rocketmq.client.exception.MQBrokerException;
+import org.apache.rocketmq.remoting.exception.RemotingConnectException;
 import org.apache.rocketmq.remoting.exception.RemotingTimeoutException;
 import org.apache.rocketmq.client.producer.SendResult;
 import org.apache.rocketmq.client.producer.SendStatus;
@@ -83,6 +84,17 @@ class MessageProducerTest {
 
         assertEquals(SendOutcome.Status.SEND_UNKNOWN, outcome.getStatus());
         verify(metrics).recordSend(eq("SEND_UNKNOWN"), anyLong());
+    }
+
+    @Test
+    void connectRefusedIsDefiniteFailedForImmediateCompensation() {
+        when(rocketMQTemplate.syncSend(anyString(), any(Message.class), anyLong()))
+                .thenThrow(new MessagingException("connect failed", new RemotingConnectException("127.0.0.1:10911")));
+
+        SendOutcome outcome = producer.send("hmdp-seckill-order", "CREATE", "1:10", envelope());
+
+        assertEquals(SendOutcome.Status.SEND_FAILED, outcome.getStatus());
+        verify(metrics).recordSend(eq("SEND_FAILED"), anyLong());
     }
 
     @Test

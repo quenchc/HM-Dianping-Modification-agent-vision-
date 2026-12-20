@@ -155,8 +155,12 @@ class MockEmbeddingProvider:
 
     def __init__(self, dimension: int = 1024) -> None:
         self.dimension = dimension
+        self._cache: dict[str, list[float]] = {}
 
     def _vector(self, text: str) -> list[float]:
+        cached = self._cache.get(text)
+        if cached is not None:
+            return cached
         vector = [0.0] * self.dimension
         tokens = tokenize(text)
         features = list(tokens)
@@ -171,7 +175,11 @@ class MockEmbeddingProvider:
             sign = 1.0 if digest[4] & 1 == 0 else -1.0
             vector[index] += sign * (1.0 + math.log(tf))
         norm = math.sqrt(sum(value * value for value in vector)) or 1.0
-        return [value / norm for value in vector]
+        result = [value / norm for value in vector]
+        if len(self._cache) >= 2048:
+            self._cache.clear()
+        self._cache[text] = result
+        return result
 
     async def embed(self, texts: list[str], *, text_type: str = "document") -> list[list[float]]:
         return [self._vector(text) for text in texts]

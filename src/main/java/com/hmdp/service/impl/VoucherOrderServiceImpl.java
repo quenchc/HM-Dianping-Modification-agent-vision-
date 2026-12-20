@@ -30,12 +30,18 @@ import org.springframework.stereotype.Service;
 import javax.annotation.Resource;
 import java.time.LocalDateTime;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 /**
- * 秒杀接单（M2-03/04）：
- * 限流 → 时间窗 → 复用已有 requestId → Lua 预扣 → 落请求记录 → 500ms 同步发送。
+ * 秒杀接单（M2-03/04 + M7-07 性能调优）：
+ * 限流 → 时间窗(5s本地缓存) → Redis reqmap 复用 → Lua 预扣 → 落请求记录 → Pipeline 写缓存 → 500ms 同步发送。
  *
- * 落单不在本类完成：消费者负责 MySQL 事务、库存扣减与订单插入。
+ * M7-07 调优要点：
+ * 1. 秒杀券时间窗增加 5 秒本地短缓存，2,000 并发下避免每次请求重复查询 MySQL tb_seckill_voucher；
+ * 2. 正常首次下单不再每次回源 MySQL 查活跃请求，也不再盲目先查一次 Redis ensureStock，
+ *    仅在 Lua 返回 -1（Redis 丢失）或 -3（并发重复）时才回源 DB 兜底；
+ * 3. saveQueued + bindRequest 通过 Redis Pipeline 合并为 1 次网络往返。
  */
 @Slf4j
 @Service
@@ -43,6 +49,9 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         implements IVoucherOrderService {
 
     private static final long SEND_TIMEOUT_MS = 500L;
+    private static final long VOUCHER_WINDOW_CACHE_TTL_MS = 5_000L;
+
+    private final ConcurrentHashMap<Long, CachedVoucherWindow> voucherWindowCache = new ConcurrentHashMap<>();
 
     @Resource
     private SeckillRedisService redisService;
@@ -76,6 +85,17 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
     @Override
     public SeckillSubmitResult seckillVoucher(Long voucherId, String ip, Long userId) {
+        long startNanos = System.nanoTime();
+        try {
+            return doSeckillVoucher(voucherId, ip, userId);
+        } finally {
+            if (metrics != null) {
+                metrics.recordAcceptDuration(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
+            }
+        }
+    }
+
+    private SeckillSubmitResult doSeckillVoucher(Long voucherId, String ip, Long userId) {
         // 1) 限流放在最前面：未登录脚本也会消耗令牌
         if (!redisService.acquireRate(ip)) {
             metrics.recordAccept("RATE_LIMITED");
@@ -85,8 +105,8 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             return SeckillSubmitResult.rejected(401, "缺少用户身份");
         }
 
-        // 2) 时间窗
-        SeckillVoucher seckillVoucher = seckillVoucherService.getById(voucherId);
+        // 2) 时间窗（5s 本地短缓存，避免 2,000 并发全部穿透到 MySQL）
+        SeckillVoucher seckillVoucher = loadVoucherWindow(voucherId);
         if (seckillVoucher == null) {
             return SeckillSubmitResult.rejected(404, "秒杀券不存在");
         }
@@ -98,29 +118,35 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             return SeckillSubmitResult.rejected(200, "秒杀已结束");
         }
 
-        // 3) 重复点击复用：Redis reqmap → DB 活跃请求（Redis 丢失时兜底）
-        SeckillSubmitResult existing = resolveExisting(userId, voucherId);
+        // 3) 重复点击复用：热路径仅读 Redis reqmap，不打 MySQL；Redis 丢失/并发竞争时再回源 DB
+        SeckillSubmitResult existing = resolveExistingFromCache(userId, voucherId);
         if (existing != null) {
             metrics.recordAccept("REUSE");
             return existing;
         }
 
-        // 4) 预扣（Redis 库存缺失时按 MySQL 懒加载重建）
-        if (stockService.ensureStock(voucherId) == null) {
-            return SeckillSubmitResult.rejected(404, "秒杀券不存在");
-        }
+        // 4) Lua 原子预扣（直接尝试，仅 -1 缺失库存时才触发 ensureStock 与 DB 活跃请求兜底）
         String requestId = Ulid.next();
         int result = redisService.preDeduct(voucherId, userId);
         if (result == -1) {
-            // 极端情况下 key 在 ensure 之后被删除，重建后重试一次
-            if (stockService.ensureStock(voucherId) != null) {
-                result = redisService.preDeduct(voucherId, userId);
+            // Redis 库存缺失（首次未预热或 F8 Redis 清空）：重建库存并检查 DB 已有活跃请求
+            if (stockService.ensureStock(voucherId) == null) {
+                return SeckillSubmitResult.rejected(404, "秒杀券不存在");
             }
+            SeckillSubmitResult dbExisting = resolveExistingFromDb(userId, voucherId);
+            if (dbExisting != null) {
+                metrics.recordAccept("REUSE");
+                return dbExisting;
+            }
+            result = redisService.preDeduct(voucherId, userId);
         }
         if (result != 0) {
             if (result == -3) {
                 // 并发重复：另一个线程刚刚写入 reqmap 或 DB
-                SeckillSubmitResult raced = resolveExisting(userId, voucherId);
+                SeckillSubmitResult raced = resolveExistingFromCache(userId, voucherId);
+                if (raced == null) {
+                    raced = resolveExistingFromDb(userId, voucherId);
+                }
                 if (raced != null) {
                     return raced;
                 }
@@ -135,7 +161,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             return SeckillSubmitResult.rejected(200, "下单失败");
         }
 
-        // 5) 落请求记录（事实来源），再写缓存
+        // 5) 落请求记录（事实来源），再用 Redis Pipeline 一次合并写缓存与绑定 reqmap
         try {
             requestService.createQueued(requestId, userId, voucherId);
         } catch (RuntimeException e) {
@@ -144,8 +170,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             return SeckillSubmitResult.rejected(503, "系统繁忙，请稍后重试");
         }
         try {
-            cacheService.saveQueued(requestId, userId, voucherId);
-            cacheService.bindRequest(userId, voucherId, requestId);
+            cacheService.saveQueuedAndBind(requestId, userId, voucherId);
         } catch (RuntimeException e) {
             // Redis 失败不影响 DB 事实，结果查询会回源
             log.warn("写入秒杀缓存失败 requestId={}", requestId, e);
@@ -183,24 +208,46 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         return SeckillSubmitResult.rejected(503, "系统繁忙，请稍后重试");
     }
 
-    private SeckillSubmitResult resolveExisting(Long userId, Long voucherId) {
-        String bound = cacheService.getBoundRequestId(userId, voucherId);
-        if (bound != null) {
-            Map<String, String> cache = cacheService.getRequest(bound);
-            SeckillRequestStatus status = cache.isEmpty()
-                    ? null : SeckillRequestStatus.fromName(cache.get("status"));
-            if (status == SeckillRequestStatus.CREATED) {
-                return SeckillSubmitResult.accepted(bound, status);
-            }
-            if (status != null && !status.isTerminal()) {
-                return SeckillSubmitResult.accepted(bound, status);
-            }
-            if (status == SeckillRequestStatus.FAILED || status == SeckillRequestStatus.CANCELLED) {
-                cacheService.unbindRequest(userId, voucherId);
-            }
+    private SeckillVoucher loadVoucherWindow(Long voucherId) {
+        if (voucherId == null) {
+            return null;
         }
+        long nowMs = System.currentTimeMillis();
+        CachedVoucherWindow cached = voucherWindowCache.get(voucherId);
+        if (cached != null && cached.expireAtMs > nowMs) {
+            return cached.voucher;
+        }
+        SeckillVoucher fresh = seckillVoucherService.getById(voucherId);
+        if (fresh != null) {
+            if (voucherWindowCache.size() > 1024) {
+                voucherWindowCache.clear();
+            }
+            voucherWindowCache.put(voucherId, new CachedVoucherWindow(fresh, nowMs + VOUCHER_WINDOW_CACHE_TTL_MS));
+        }
+        return fresh;
+    }
 
-        // Redis 丢失时用 DB 兜底
+    private SeckillSubmitResult resolveExistingFromCache(Long userId, Long voucherId) {
+        String bound = cacheService.getBoundRequestId(userId, voucherId);
+        if (bound == null) {
+            return null;
+        }
+        Map<String, String> cache = cacheService.getRequest(bound);
+        SeckillRequestStatus status = cache.isEmpty()
+                ? null : SeckillRequestStatus.fromName(cache.get("status"));
+        if (status == SeckillRequestStatus.CREATED) {
+            return SeckillSubmitResult.accepted(bound, status);
+        }
+        if (status != null && !status.isTerminal()) {
+            return SeckillSubmitResult.accepted(bound, status);
+        }
+        if (status == SeckillRequestStatus.FAILED || status == SeckillRequestStatus.CANCELLED) {
+            cacheService.unbindRequest(userId, voucherId);
+        }
+        return null;
+    }
+
+    private SeckillSubmitResult resolveExistingFromDb(Long userId, Long voucherId) {
         SeckillRequest active = requestService.findLatestActive(userId, voucherId);
         if (active != null) {
             SeckillRequestStatus status = SeckillRequestStatus.fromDb(active.getStatus());
@@ -209,5 +256,15 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             return SeckillSubmitResult.accepted(active.getRequestId(), status);
         }
         return null;
+    }
+
+    private static final class CachedVoucherWindow {
+        private final SeckillVoucher voucher;
+        private final long expireAtMs;
+
+        private CachedVoucherWindow(SeckillVoucher voucher, long expireAtMs) {
+            this.voucher = voucher;
+            this.expireAtMs = expireAtMs;
+        }
     }
 }

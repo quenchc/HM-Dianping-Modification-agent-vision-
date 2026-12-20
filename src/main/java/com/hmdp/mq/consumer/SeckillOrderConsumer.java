@@ -21,9 +21,10 @@ import org.springframework.stereotype.Component;
 
 import javax.annotation.Resource;
 import java.time.LocalDateTime;
+import java.util.concurrent.TimeUnit;
 
 /**
- * 秒杀订单消费者（M2-05）。
+ * 秒杀订单消费者（M2-05 / M7-07 线程与延迟观测调优）。
  *
  * 事务内：消费日志幂等 → 活跃订单检查 → 扣 MySQL 库存 → 插订单 → 回写请求状态。
  * 事务提交后：回写 Redis、发送 5 分钟延迟消息。
@@ -34,7 +35,7 @@ import java.time.LocalDateTime;
         topic = MqConstants.Topics.SECKILL_ORDER,
         consumerGroup = MqConstants.Groups.ORDER,
         selectorExpression = MqConstants.Tags.CREATE,
-        consumeThreadNumber = 20,
+        consumeThreadNumber = 32,
         maxReconsumeTimes = MqConstants.MAX_RECONSUME_TIMES)
 public class SeckillOrderConsumer extends AbstractEventConsumer<SeckillOrderRequestedEvent> {
 
@@ -65,6 +66,17 @@ public class SeckillOrderConsumer extends AbstractEventConsumer<SeckillOrderRequ
 
     @Override
     protected void handle(EventEnvelope<SeckillOrderRequestedEvent> event, ConsumeContext context) {
+        long startNanos = System.nanoTime();
+        try {
+            handleInternal(event);
+        } finally {
+            if (metrics != null) {
+                metrics.recordConsumeDuration(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
+            }
+        }
+    }
+
+    private void handleInternal(EventEnvelope<SeckillOrderRequestedEvent> event) {
         SeckillOrderRequestedEvent payload = event.getPayload();
         if (payload == null || payload.getRequestId() == null
                 || payload.getUserId() == null || payload.getVoucherId() == null) {

@@ -171,6 +171,9 @@ class RagIndexer:
         for text in texts:
             self.encoder.observe(text)
         self._keyword.replace_document(doc_type, source_id, keyword_chunks)
+        # M7-07：增量写入累计达到阈值时用全量块文本重算 BM25，消除长期 df 只增不减导致的 IDF 漂移
+        if self.encoder.needs_rebalance(self._settings.bm25_rebalance_every):
+            self.rebalance_bm25()
         await self._report(
             token,
             [self._status_item(doc_type, source_id, content_hash, version, len(chunks), trace_id)],
@@ -324,6 +327,16 @@ class RagIndexer:
             "chunkCount": chunk_count,
             "status": 0 if version == 0 else 1,
         }
+
+    def rebalance_bm25(self) -> int:
+        """M7-07：按本地语料全量重算 BM25 词频，消除增量 df 只增不减导致的漂移。"""
+        texts = self._keyword.all_texts()
+        if not texts:
+            return 0
+        self.encoder = Bm25Encoder(k1=self.encoder.k1, b=self.encoder.b).fit(texts)
+        self.encoder.save(self._bm25_path)
+        logger.info("bm25_rebalanced", docs=self.encoder.doc_count)
+        return self.encoder.doc_count
 
     async def stats(self) -> dict[str, Any]:
         try:

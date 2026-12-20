@@ -1,6 +1,12 @@
 server:
   port: ${SERVER_PORT:8081}
   shutdown: graceful
+  tomcat:
+    threads:
+      max: ${TOMCAT_MAX_THREADS:200}
+      min-spare: ${TOMCAT_MIN_SPARE:20}
+    accept-count: ${TOMCAT_ACCEPT_COUNT:500}
+    max-connections: ${TOMCAT_MAX_CONNECTIONS:4096}
 
 spring:
   application:
@@ -14,8 +20,8 @@ spring:
     password: ${DB_PASSWORD:}
     hikari:
       pool-name: hmdp-pool
-      maximum-pool-size: ${DB_POOL_MAX:20}
-      minimum-idle: 2
+      maximum-pool-size: ${DB_POOL_MAX:32}
+      minimum-idle: ${DB_POOL_MIN_IDLE:4}
       connection-timeout: 3000
       validation-timeout: 2000
   redis:
@@ -26,9 +32,9 @@ spring:
     timeout: 2s
     lettuce:
       pool:
-        max-active: 10
-        max-idle: 10
-        min-idle: 1
+        max-active: ${REDIS_POOL_MAX_ACTIVE:32}
+        max-idle: ${REDIS_POOL_MAX_IDLE:32}
+        min-idle: ${REDIS_POOL_MIN_IDLE:4}
         time-between-eviction-runs: 10s
   jackson:
     default-property-inclusion: non_null # JSON处理时忽略非空字段
@@ -105,6 +111,7 @@ hmdp:
     retention-cron: ${AUDIT_RETENTION_CRON:0 30 3 * * ?}
   trace:
     header-name: ${TRACE_HEADER_NAME:X-Trace-Id}
+    sample-rate: ${TRACE_SAMPLE_RATE:1.0}
 
 agent:
   base-url: ${AGENT_BASE_URL:http://127.0.0.1:8090}
@@ -127,6 +134,7 @@ logging:
   level:
     root: info
     com.hmdp: debug
+    com.hmdp.mapper: info
   # 只定义级别；appender 与 traceId 格式在 logback-spring.xml
   hmdp:
     log-dir: ${LOG_DIR:target/logs}

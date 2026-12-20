@@ -6,9 +6,9 @@ from contextlib import asynccontextmanager
 
 import httpx
 import structlog
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import ValidationError
 
 from .api import chat_router, hmac_error_response, internal_router
@@ -16,6 +16,7 @@ from .clients.java_client import JavaToolClient
 from .clients.llm import create_llm_provider
 from .config import Settings, get_settings
 from .observability.logging import TraceIdMiddleware, configure_logging
+from .observability.metrics import get_metrics
 from .rag.service import RagService
 from .security.hmac import HmacError, HmacVerifier
 from .services.chat_service import ChatService
@@ -37,6 +38,8 @@ def create_app(settings: Settings | None = None, chat_service: ChatService | Non
             connect_timeout_ms=settings.java_connect_timeout_ms,
             read_timeout_ms=settings.java_read_timeout_ms,
             max_retries=settings.java_max_retries,
+            max_connections=settings.java_max_connections,
+            max_keepalive_connections=settings.java_max_keepalive_connections,
         )
         rag = RagService(settings, client)
         service = ChatService(settings, provider, client, rag=rag)
@@ -45,6 +48,7 @@ def create_app(settings: Settings | None = None, chat_service: ChatService | Non
         settings.agent_internal_token,
         max_skew_seconds=settings.internal_max_skew_seconds,
         nonce_ttl_seconds=settings.nonce_cache_ttl_seconds,
+        redis_url=settings.hmac_nonce_redis_url,
     )
 
     @asynccontextmanager
@@ -117,23 +121,53 @@ def create_app(settings: Settings | None = None, chat_service: ChatService | Non
             content={"code": "INVALID_ARGUMENT", "message": f"{field}: {message}" if field else message},
         )
 
+    _java_health_cache: dict[str, object] = {"ts": 0.0, "status": "unknown"}
+
     @app.get("/health")
-    async def health() -> dict:
-        java_status = "unknown"
-        try:
-            async with httpx.AsyncClient(timeout=0.5, trust_env=False) as client:
-                response = await client.get(f"{settings.java_base_url}/actuator/health")
-                java_status = "up" if response.status_code == 200 else f"http_{response.status_code}"
-        except httpx.HTTPError:
-            java_status = "down"
+    async def health(shallow: bool = Query(default=False)) -> dict:
+        import time
+
+        if shallow:
+            return {
+                "status": "ok",
+                "service": settings.app_name,
+                "env": settings.env,
+                "llmMode": settings.llm_mode,
+                "checkpoint": settings.checkpoint_backend,
+                "hmacNonceBackend": verifier.nonce_backend,
+            }
+        now = time.monotonic()
+        if now - float(_java_health_cache["ts"]) < 5.0 and _java_health_cache["status"] != "unknown":
+            java_status = str(_java_health_cache["status"])
+        else:
+            java_status = "unknown"
+            try:
+                async with httpx.AsyncClient(timeout=0.5, trust_env=False) as client:
+                    response = await client.get(f"{settings.java_base_url}/actuator/health")
+                    java_status = "up" if response.status_code == 200 else f"http_{response.status_code}"
+            except httpx.HTTPError:
+                java_status = "down"
+            _java_health_cache["ts"] = now
+            _java_health_cache["status"] = java_status
         return {
             "status": "ok" if java_status == "up" else "degraded",
             "service": settings.app_name,
             "env": settings.env,
             "llmMode": settings.llm_mode,
             "checkpoint": settings.checkpoint_backend,
+            "hmacNonceBackend": verifier.nonce_backend,
             "dependencies": {"java": java_status},
         }
+
+    @app.get("/metrics")
+    async def metrics(format: str = Query(default="json")):
+        collector = get_metrics()
+        if format.lower() == "prometheus":
+            return PlainTextResponse(
+                collector.to_prometheus(),
+                media_type="text/plain; version=0.0.4; charset=utf-8",
+            )
+        return collector.snapshot()
 
     return app
 

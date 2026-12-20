@@ -143,7 +143,9 @@ public class MessageProducer implements EventSender {
     }
 
     /**
-     * 异常分类：Broker 明确拒绝 → FAILED；网络/超时类 → UNKNOWN。
+     * 异常分类（M1-03 / M7-05 F3 故障演练校准）：
+     * - 确定未入队（Broker 拒绝、消息过大、连接未建立 RemotingConnectException / ConnectException、无路由）→ FAILED（可安全立即回补）；
+     * - 已发未回（读超时 RemotingTimeoutException、未知网络抖动）→ UNKNOWN（绝不盲目回补，交由核查任务兜底）。
      */
     private SendOutcome classify(Throwable error, long latency) {
         Throwable cause = error;
@@ -151,8 +153,17 @@ public class MessageProducer implements EventSender {
             if (cause instanceof MQBrokerException) {
                 return SendOutcome.failed(latency, cause.getClass().getSimpleName() + ":" + cause.getMessage());
             }
-            if (cause.getClass().getSimpleName().contains("MessageTooLarge")) {
-                return SendOutcome.failed(latency, "MessageTooLarge");
+            if (cause instanceof java.net.ConnectException) {
+                return SendOutcome.failed(latency, "ConnectException:" + cause.getMessage());
+            }
+            String simpleName = cause.getClass().getSimpleName();
+            if (simpleName.contains("MessageTooLarge") || simpleName.contains("RemotingConnectException")) {
+                return SendOutcome.failed(latency, simpleName + ":" + cause.getMessage());
+            }
+            String msg = cause.getMessage();
+            if (msg != null && (msg.contains("No route info of this topic")
+                    || msg.contains("connect to") && msg.contains("failed"))) {
+                return SendOutcome.failed(latency, simpleName + ":" + msg);
             }
             cause = cause.getCause();
         }

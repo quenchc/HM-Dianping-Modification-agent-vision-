@@ -35,11 +35,14 @@ class Settings(BaseSettings):
     agent_internal_token: str = ""
     internal_max_skew_seconds: int = 300
     nonce_cache_ttl_seconds: int = 600
+    hmac_nonce_redis_url: str = ""
     java_connect_timeout_ms: int = 300
     java_read_timeout_ms: int = 1500
     java_max_retries: int = 1
+    java_max_connections: int = 100
+    java_max_keepalive_connections: int = 40
 
-    # 向量库（M5 使用）
+    # 向量库（M5 使用 / M7-07 ef 调优）
     qdrant_url: str = "http://127.0.0.1:6333"
     qdrant_collection: str = "hmdp_knowledge_current"
     # remote=真实 Qdrant；local=进程内模式（沙箱/单测），两者用同一套客户端接口
@@ -47,6 +50,7 @@ class Settings(BaseSettings):
     qdrant_local_path: str = ".rag-qdrant"
     qdrant_collection_base: str = "hmdp_knowledge_v3_1024"
     qdrant_timeout_seconds: float = 3.0
+    qdrant_hnsw_ef: int = 64
 
     # RAG 索引与检索
     rag_enabled: bool = True
@@ -73,6 +77,8 @@ class Settings(BaseSettings):
     rag_context_doc_max_tokens: int = 800
     rag_keyword_fallback_path: str = ".rag-cache/keyword-index.json"
     rag_sync_max_docs: int = 200
+    bm25_rebalance_every: int = 50
+    trace_sample_rate: float = 1.0
 
     # 模型
     llm_mode: Literal["real", "mock"] = "real"

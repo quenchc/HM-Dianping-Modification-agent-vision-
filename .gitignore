@@ -58,3 +58,7 @@ __pycache__/
 agent/.rag-cache/
 agent/.rag-qdrant/
 agent/.rag-eval/
+
+# M7 coverage temp files
+.coverage
+htmlcov/
